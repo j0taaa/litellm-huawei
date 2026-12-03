@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import type { SearchTool } from "../src/shared/types";
 
 function expectedLiteLLMUiUrl(pageUrl: string): string {
   const url = new URL(pageUrl);
@@ -597,7 +598,7 @@ test("navigate main MaaS UI pages", async ({ page }) => {
 
 
 test("manages LiteLLM search tools", async ({ page }) => {
-  let searchTools = [{
+  let searchTools: SearchTool[] = [{
     search_tool_id: "tool-db",
     search_tool_name: "perplexity-search",
     litellm_params: { search_provider: "perplexity", api_key: "sk-***", api_base: "https://api.perplexity.ai" },
@@ -611,8 +612,8 @@ test("manages LiteLLM search tools", async ({ page }) => {
     search_tool_info: { description: "Config tool" },
     is_from_config: true
   }];
-  let createPayload: Record<string, any> | undefined;
-  let updatePayload: Record<string, any> | undefined;
+  let createPayload: SearchTool | undefined;
+  let updatePayload: Partial<SearchTool> | undefined;
   let testPayload: Record<string, any> | undefined;
   let deleteUrl = "";
 

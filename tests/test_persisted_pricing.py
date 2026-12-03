@@ -28,18 +28,26 @@ def test_persisted_chat_spend(model, off_peak, stream, cached):
                "stream": stream}
     if stream:
         payload["stream_options"] = {"include_usage": True}
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["LITELLM_MASTER_KEY"]}
+    verify_header = off_peak and not stream and not cached
+    if verify_header:
+        headers["x-litellm-spend-logs-metadata"] = json.dumps({
+            "nested": [{"HuAwEi_fixture": "discarded", "reference": "safe-metadata-fixture"}],
+        })
     request = urllib.request.Request(
-        os.environ["HUAWEI_TEST_PROXY"] + "/v1/chat/completions", json.dumps(payload).encode(),
-        {"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["LITELLM_MASTER_KEY"]},
+        os.environ["HUAWEI_TEST_PROXY"] + "/v1/chat/completions", json.dumps(payload).encode(), headers,
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         output = response.read().decode()
     first = json.loads(output.splitlines()[0].removeprefix("data: ") if stream else output)
     if stream:
         assert "data: [DONE]" in output
-    spend, prompt, completion = asyncio.run(spend_row(first["id"]))
+    spend, prompt, completion, metadata = asyncio.run(spend_row(first["id"]))
     assert (prompt, completion) == (1000, 100)
     assert spend == pytest.approx(expected, abs=1e-12)
+    if verify_header:
+        assert "safe-metadata-fixture" in metadata
+        assert "huawei_fixture" not in metadata.lower()
 
 
 async def spend_row(request_id):
@@ -48,7 +56,7 @@ async def spend_row(request_id):
     try:
         for _ in range(60):
             row = await connection.fetchrow(
-                'SELECT spend, prompt_tokens, completion_tokens FROM "LiteLLM_SpendLogs" WHERE request_id = $1',
+                'SELECT spend, prompt_tokens, completion_tokens, metadata FROM "LiteLLM_SpendLogs" WHERE request_id = $1',
                 request_id,
             )
             if row is not None:
