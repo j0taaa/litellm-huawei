@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { LiteLLMClient } from "./litellm.js";
 
-import { mutateMetadata, pruneAssignments, withMetadataLock, type KeyMetadataRow } from "./metadata-transaction.js";
+import { missingTargets, mutateMetadata, pruneAssignments, withMetadataLock, type KeyMetadataRow } from "./metadata-transaction.js";
 
 export const skillInputSchema = z.object({
   name: z.string().min(1),
@@ -86,7 +86,7 @@ export class PromptSkillStore {
         [id, input.name, input.description, input.enabled, input.instructions]
       );
       const effective = assignments.length && client ? await this.replaceAssignments(client, id, assignments) : [];
-      return serializeSkill(row.rows[0], effective);
+      return { ...serializeSkill(row.rows[0], effective), removedAssignments: missingTargets(assignments, effective) };
     };
     return assignments.length ? this.change(token, insert) : insert();
   }
@@ -99,13 +99,13 @@ export class PromptSkillStore {
         [id, input.name, input.description, input.enabled, input.instructions]
       );
       if (!row.rows[0]) throw Object.assign(new Error("skill_not_found"), { statusCode: 404 });
-      const removed = await pruneAssignments(client, "prompt_skill_assignments");
+      const removed = await pruneAssignments(client, "prompt_skill_assignments", assignments === undefined ? undefined : id);
       if (assignments === undefined) {
         const effective = (await this.assignmentRows(client)).filter((assignment) => assignment.skill_id === id);
         return { ...serializeSkill(row.rows[0], effective), removedAssignments: removed };
       }
       const effective = await this.replaceAssignments(client, id, assignments);
-      return { ...serializeSkill(row.rows[0], effective), removedAssignments: removed + assignments.length - effective.length };
+      return { ...serializeSkill(row.rows[0], effective), removedAssignments: removed + missingTargets(assignments, effective) };
     });
   }
 
@@ -120,7 +120,8 @@ export class PromptSkillStore {
     return this.change(token, async (client) => {
       const exists = await client.query<SkillRow>("SELECT * FROM prompt_skills WHERE id = $1", [id]);
       if (!exists.rows[0]) throw Object.assign(new Error("skill_not_found"), { statusCode: 404 });
-      return serializeSkill(exists.rows[0], await this.replaceAssignments(client, id, assignments));
+      const effective = await this.replaceAssignments(client, id, assignments);
+      return { ...serializeSkill(exists.rows[0], effective), removedAssignments: missingTargets(assignments, effective) };
     });
   }
 

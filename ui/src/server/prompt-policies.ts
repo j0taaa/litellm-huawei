@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { LiteLLMClient } from "./litellm.js";
 
-import { mutateMetadata, pruneAssignments, withMetadataLock, type KeyMetadataRow } from "./metadata-transaction.js";
+import { missingTargets, mutateMetadata, pruneAssignments, withMetadataLock, type KeyMetadataRow } from "./metadata-transaction.js";
 
 export const ruleSchema = z.object({
   id: z.string().min(1).optional(),
@@ -151,7 +151,7 @@ export class PromptPolicyStore {
         [id, normalized.name, normalized.description, normalized.enabled, JSON.stringify(normalized.rules)]
       );
       const effective = assignments.length && client ? await this.replaceAssignments(client, id, assignments) : [];
-      return serializePolicy(row.rows[0], effective);
+      return { ...serializePolicy(row.rows[0], effective), removedAssignments: missingTargets(assignments, effective) };
     };
     return assignments.length ? this.change(token, insert) : insert();
   }
@@ -165,13 +165,13 @@ export class PromptPolicyStore {
         [id, normalized.name, normalized.description, normalized.enabled, JSON.stringify(normalized.rules)]
       );
       if (!row.rows[0]) throw Object.assign(new Error("policy_not_found"), { statusCode: 404 });
-      const removed = await pruneAssignments(client, "prompt_policy_assignments");
+      const removed = await pruneAssignments(client, "prompt_policy_assignments", assignments === undefined ? undefined : id);
       if (assignments === undefined) {
         const effective = (await this.assignmentRows(client)).filter((assignment) => assignment.policy_id === id);
         return { ...serializePolicy(row.rows[0], effective), removedAssignments: removed };
       }
       const effective = await this.replaceAssignments(client, id, assignments);
-      return { ...serializePolicy(row.rows[0], effective), removedAssignments: removed + assignments.length - effective.length };
+      return { ...serializePolicy(row.rows[0], effective), removedAssignments: removed + missingTargets(assignments, effective) };
     });
   }
 
@@ -186,7 +186,8 @@ export class PromptPolicyStore {
     return this.change(token, async (client) => {
       const exists = await client.query<PromptPolicyRow>("SELECT * FROM prompt_policies WHERE id = $1", [id]);
       if (!exists.rows[0]) throw Object.assign(new Error("policy_not_found"), { statusCode: 404 });
-      return serializePolicy(exists.rows[0], await this.replaceAssignments(client, id, assignments));
+      const effective = await this.replaceAssignments(client, id, assignments);
+      return { ...serializePolicy(exists.rows[0], effective), removedAssignments: missingTargets(assignments, effective) };
     });
   }
 

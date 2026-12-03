@@ -79,13 +79,22 @@ export async function updateKey(
 
 type AssignmentTable = "prompt_policy_assignments" | "prompt_skill_assignments";
 
-export async function pruneAssignments(client: PoolClient, table: AssignmentTable) {
+export async function pruneAssignments(client: PoolClient, table: AssignmentTable, replacingId?: string) {
+  const owner = table === "prompt_policy_assignments" ? "policy_id" : "skill_id";
   const result = await client.query(`
     DELETE FROM ${table} a
-    WHERE (a.target_type = 'key' AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" k WHERE k.token = a.target_id))
-       OR (a.target_type = 'team' AND NOT EXISTS (SELECT 1 FROM "LiteLLM_TeamTable" t WHERE t.team_id = a.target_id))
-  `);
+    WHERE ($1::text IS NULL OR a.${owner} <> $1)
+      AND ((a.target_type = 'key' AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" k WHERE k.token = a.target_id))
+        OR (a.target_type = 'team' AND NOT EXISTS (SELECT 1 FROM "LiteLLM_TeamTable" t WHERE t.team_id = a.target_id)))
+  `, [replacingId ?? null]);
   return result.rowCount ?? 0;
+}
+
+type AssignmentTarget = { target_type: "key" | "team"; target_id: string };
+
+export function missingTargets(requested: AssignmentTarget[], saved: AssignmentTarget[]) {
+  const distinct = new Set(requested.map(({ target_type, target_id }) => `${target_type}:${target_id}`));
+  return distinct.size - saved.length;
 }
 
 export async function mutateMetadata<T>(

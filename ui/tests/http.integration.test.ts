@@ -298,6 +298,13 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
     const pruned = await app.inject({ url: "/api/prompt-policies", cookies });
     expect(pruned.json().removedAssignments).toBe(1);
     expect(pruned.json().policies.find((item: { id: string }) => item.id === policy).assignments).toEqual([]);
+    await pool.query("INSERT INTO prompt_policy_assignments (policy_id, target_type, target_id) VALUES ($1, 'key', $2)", [policy, orphan]);
+    intercept = async (url) => url.startsWith("/key/list?") ? { keys: [] } : undefined;
+    const updated = await app.inject({ method: "PATCH", url: `/api/prompt-policies/${policy}`, headers, cookies, payload: {
+      name: policy, assignments: [{ target_type: "key", target_id: orphan }]
+    } });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json().removedAssignments).toBe(1);
     let metadata: Record<string, unknown> = { extra: true };
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
