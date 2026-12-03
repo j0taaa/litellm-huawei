@@ -37,6 +37,58 @@ async function expectDialogFits(page: Page, dialog: Locator, action: Locator) {
   await expect.poll(() => dialog.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);
 }
 
+test("management table actions align and model identifiers fit at desktop and mobile widths", async ({ page }, testInfo) => {
+  await page.route("**/api/keys?**", (route) => route.fulfill({ json: { keys: [exampleKey] } }));
+  const modelName = "deepseek-v4.1-flash-1017";
+  const displayName = "DeepSeek V4.1 Flash 1017";
+  const upstream = `openai/${modelName}`;
+  await page.route("**/api/models", (route) => route.fulfill({ json: { data: [{
+    ...exampleModel, model_name: modelName, display_name: displayName,
+    litellm_params: { model: upstream, custom_llm_provider: "openai" }
+  }] } }));
+  await page.route("**/api/prompt-policies", (route) => route.fulfill({ json: { policies: [{
+    id: "policy", name: "Action policy", enabled: true, rules: [], assignments: []
+  }] } }));
+  await page.route("**/api/skills", (route) => route.fulfill({ json: { skills: [{
+    id: "skill", name: "Action skill", enabled: true, assignments: []
+  }] } }));
+  await page.route("**/api/search-tools", (route) => route.fulfill({ json: { search_tools: [{
+    search_tool_name: "Action search", search_tool_id: "search", search_tool_type: "tavily",
+    litellm_params: { search_provider: "tavily" }
+  }] } }));
+  await page.route("**/api/search-tools/providers", (route) => route.fulfill({ json: { providers: [] } }));
+  const widths = testInfo.project.name === "mobile" ? [390] : [1440, 1280];
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const route of ["/keys", "/models", "/teams", "/policies", "/skills", "/search-tools"]) {
+      await page.goto(route);
+      const cell = page.locator('td[data-label="Actions"]').first();
+      const actions = cell.locator(".row-actions");
+      await expect(actions, `${route} at ${width}px`).toBeVisible();
+      const rightEdge = await actions.evaluate((element) => element.getBoundingClientRect().right);
+      const cellEdge = await cell.evaluate((element) => element.getBoundingClientRect().right - parseFloat(getComputedStyle(element).paddingRight));
+      expect(Math.abs(rightEdge - cellEdge), `${route} at ${width}px`).toBeLessThan(1);
+      if (width > 920) {
+        const heading = page.getByRole("columnheader", { name: "Actions" });
+        const labelEdge = await heading.evaluate((element) => {
+          const range = document.createRange();
+          range.selectNodeContents(element);
+          return range.getBoundingClientRect().right;
+        });
+        expect(Math.abs(rightEdge - labelEdge), `${route} at ${width}px`).toBeLessThan(1);
+      }
+      if (route === "/models") {
+        for (const identifier of [modelName, displayName, upstream]) {
+          const text = page.getByTitle(identifier, { exact: true });
+          await expect(text).toBeVisible();
+          await expect(text).toHaveCSS("white-space", "nowrap");
+          expect(await text.evaluate((element) => element.scrollWidth - element.clientWidth), `${identifier} at ${width}px`).toBeLessThanOrEqual(0);
+        }
+      }
+    }
+  }
+});
+
 test("key search resets the page, and canceling deactivation or deletion sends no write", async ({ page }) => {
   let writes = 0;
   await page.route("**/api/keys**", (route) => {

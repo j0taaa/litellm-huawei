@@ -152,8 +152,14 @@ export function StatsActions({ exportHref, onExport, onRefresh }: {
   );
 }
 
-export function Metric({ icon, tone, label, value }: { icon: React.ReactNode; tone: Tone; label: string; value: string }) {
-  return <div className={`metric ${tone}`}><div className="metric-top"><span className="metric-icon">{icon}</span><span>{label}</span></div><strong>{value}</strong></div>;
+export function Metric({ icon, tone, label, value, description }: {
+  icon: React.ReactNode; tone: Tone; label: string; value: string; description?: string;
+}) {
+  return <div className={`metric ${tone}`}>
+    <div className="metric-top"><span className="metric-icon">{icon}</span><span>{label}</span></div>
+    <strong>{value}</strong>
+    {description && <small className="muted">{description}</small>}
+  </div>;
 }
 
 export function Breakdown({ icon, tone, title, rows, onRowClick }: { icon: React.ReactNode; tone: Tone; title: string; rows: StatsBreakdownRow[]; onRowClick?: (row: StatsBreakdownRow) => void }) {
@@ -237,11 +243,14 @@ function LineChart({
     return { x, y, row };
   });
   const path = points.map((point, index) => `${index === 0 ? "M" : "L"} ${point.x.toFixed(1)} ${point.y.toFixed(1)}`).join(" ");
+  const lastIndex = points.length - 1;
+  const tickIndices = lastIndex >= 4 && rows[0].label.length <= 10
+    ? [0, Math.floor(lastIndex / 2), lastIndex] : lastIndex > 0 ? [0, lastIndex] : [0];
   const area = points.length ? `${path} L ${points[points.length - 1].x.toFixed(1)} ${height - padding.bottom} L ${points[0].x.toFixed(1)} ${height - padding.bottom} Z` : "";
   const total = values.reduce((sum, value) => sum + value, 0);
   const last = values[values.length - 1] || 0;
   const active = activeIndex === null ? null : points[activeIndex];
-  const tooltipWidth = 118;
+  const tooltipWidth = 140;
   const tooltipHeight = 42;
   const tooltipX = active ? Math.min(width - tooltipWidth - 6, Math.max(6, active.x - tooltipWidth / 2)) : 0;
   const tooltipY = active ? Math.max(6, active.y - tooltipHeight - 12) : 0;
@@ -281,9 +290,12 @@ function LineChart({
               <text x={tooltipX + 10} y={tooltipY + 32}>{formatValue(Number(active.row[valueKey]) || 0)}</text>
             </g>
           ) : null}
-          <text x={padding.left} y={height - 8} className="line-chart-label">{rows[0]?.label}</text>
-          <text x={width - padding.right} y={height - 8} textAnchor="end" className="line-chart-label">{rows[rows.length - 1]?.label}</text>
-          <text x={padding.left - 6} y={padding.top + 4} textAnchor="end" className="line-chart-label">{maxLabel}</text>
+          {tickIndices.map((index) => {
+            const { x, row } = points[index];
+            const anchor = lastIndex === 0 ? "middle" : index === 0 ? "start" : index === lastIndex ? "end" : "middle";
+            return <text key={row.start} x={x} y={height - 8} textAnchor={anchor} className="line-chart-label time-axis-label">{row.label}</text>;
+          })}
+          {peak > 0 && <text x={padding.left - 6} y={padding.top + 4} textAnchor="end" className="line-chart-label">{maxLabel}</text>}
           <text x={padding.left - 6} y={height - padding.bottom} textAnchor="end" className="line-chart-label">0</text>
         </svg>
       ) : <p className="muted">No usage in this timeframe</p>}

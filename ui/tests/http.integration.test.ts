@@ -499,6 +499,72 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
     }
   });
 
+  it("fills the requested calendar buckets for scoped stats across the UTC+8 date boundary", async () => {
+    const model = `${prefix}-series`;
+    const key = hashKey(model);
+    const team = `${model}-team`;
+    const inserted = await pool.query<{ utc_day: string }>(`
+      INSERT INTO "LiteLLM_SpendLogs"
+        (request_id, call_type, api_key, spend, total_tokens, "startTime", "endTime", model, "user", team_id, status)
+      SELECT $1 || suffix, 'acompletion', $2, spend, tokens, started, started, $1, $3, $4, status
+      FROM (VALUES ('-before', 1.5, 8, interval '15 hours 59 minutes', 'success'),
+                   ('-after', 2.5, 12, interval '16 hours', 'success'),
+                   ('-failure', 9, 90, interval '2 days', 'failure')) AS fixture(suffix, spend, tokens, offset_time, status)
+      CROSS JOIN LATERAL (
+        SELECT date_trunc('day', now() AT TIME ZONE 'UTC') - interval '3 days' + offset_time AS started
+      ) times
+      RETURNING to_char("startTime", 'YYYY-MM-DD') AS utc_day
+    `, [model, key, internal, team]);
+    const day = inserted.rows[0].utc_day;
+    const app = await appPromise;
+    const read = async (scope = "", query = "", suffix = "") => {
+      const response = await app.inject({
+        url: `/api/stats${scope}${suffix}?model=${model}&${query}`, cookies: { maas_ui_session: internalCookie }
+      });
+      expect(response.statusCode).toBe(200);
+      return response;
+    };
+    try {
+      const utc = (await read()).json();
+      expect(utc.timeSeries).toHaveLength(8);
+      expect(utc.timeSeries.filter((row: { requests: number }) => row.requests)).toEqual([
+        expect.objectContaining({ start: `${day}T00:00:00Z`, label: day, spend: 4, requests: 2, total_tokens: 20 })
+      ]);
+      expect(utc.timeSeries[0]).toMatchObject({ spend: 0, requests: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
+      expect(utc.timeSeries.at(-1)).toMatchObject({ spend: 0, requests: 0 });
+      const local = (await read("", "zone=utc8")).json();
+      expect(local.timeSeries).toHaveLength(8);
+      const index = local.timeSeries.findIndex((row: { label: string }) => row.label === day);
+      expect(index).toBeGreaterThan(0);
+      expect(local.timeSeries.slice(index, index + 2)).toEqual([
+        expect.objectContaining({ start: `${day}T00:00:00+08:00`, requests: 1, spend: 1.5 }),
+        expect.objectContaining({ start: new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) + "T00:00:00+08:00",
+          requests: 1, spend: 2.5 })
+      ]);
+      for (const scope of [`/keys/${key}`, `/teams/${team}`]) {
+        expect((await read(scope, "zone=utc8")).json().timeSeries).toEqual(local.timeSeries);
+        const csv = await read(scope, "status=success&zone=utc8", "/export.csv");
+        expect(csv.body.trimEnd().split("\r\n")).toHaveLength(3);
+      }
+
+      const hourly = (await read("", "timeframe=24h&zone=utc8")).json();
+      expect(hourly.timeSeries).toHaveLength(25);
+      expect(hourly.timeSeries.every((row: { requests: number }) => row.requests === 0)).toBe(true);
+      expect(new Set(hourly.timeSeries.map((row: { label: string }) => row.label)).size).toBe(25);
+      const weekly = (await read("", "timeframe=90d&bucket=week")).json();
+      expect(weekly.timeSeries.length).toBeGreaterThanOrEqual(13);
+      expect(weekly.timeSeries.every((row: { start: string }) => new Date(row.start).getUTCDay() === 1)).toBe(true);
+      const monthly = (await read("", "timeframe=90d&bucket=month")).json();
+      expect(monthly.timeSeries.length).toBeGreaterThanOrEqual(3);
+      expect(monthly.timeSeries.every((row: { start: string }) => new Date(row.start).getUTCDate() === 1)).toBe(true);
+      const all = (await read("", "timeframe=all&bucket=day")).json();
+      expect(all.timeSeries[0].label).toBe(day);
+      expect(all.timeSeries.at(-1).start).toBe(utc.timeSeries.at(-1).start);
+    } finally {
+      await pool.query('DELETE FROM "LiteLLM_SpendLogs" WHERE model = $1', [model]);
+    }
+  });
+
   it("reports failed attempts by requested model and reason without adding them to successful usage", async () => {
     const team = `${prefix}-failed-attempts`;
     try {

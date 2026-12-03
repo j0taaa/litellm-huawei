@@ -197,12 +197,15 @@ export function ModelsPage() {
         </Modal>
       ) : null}
       {loadError ? <ResourceError error={loadError} retry={reload} /> : loading ? <EmptyState text="Loading models" /> : !models.length ? <EmptyState text="No models configured." /> : (
-        <table>
+        <table className="models-table">
           <thead><tr><th>Name</th><th>Upstream</th><th>Provider</th><th>Vision</th><th>Max input</th><th>Max output</th><th>Input / 1M</th><th>Output / 1M</th><th className="management-actions-heading">Actions</th></tr></thead>
           <tbody>{models.map((model) => (
             <tr key={model.model_info?.id || model.model_name}>
-              <td data-label="Name"><span><span>{model.model_name}</span>{model.display_name && model.display_name !== model.model_name && <small className="muted model-display">{model.display_name}</small>}</span></td>
-              <td data-label="Upstream">{model.litellm_params?.model || "-"}</td>
+              <td data-label="Name"><span>
+                <span className="model-identifier" title={model.model_name}>{model.model_name}</span>
+                {model.display_name && model.display_name !== model.model_name && <small className="muted model-identifier" title={model.display_name}>{model.display_name}</small>}
+              </span></td>
+              <td data-label="Upstream"><span className="model-identifier" title={model.litellm_params?.model}>{model.litellm_params?.model || "-"}</span></td>
               <td data-label="Provider" title={rawProviderLabel(model)}>{providerLabel(model)}</td>
               <td data-label="Vision">{(model.model_info?.huawei_maas?.supports_vision ?? model.model_info?.supports_vision) ? "Yes" : "No"}</td>
               <td data-label="Max input"><TokenCount value={model.model_info?.max_input_tokens} /></td>

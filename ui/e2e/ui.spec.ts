@@ -742,10 +742,12 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
       { id: "key-c", name: "Free jobs", spend: 0, requests: 1 }
     ],
     byTeam: [{ id: "team-a", name: "team-a", spend: 0.6, requests: 6 }, { id: "team-b", name: "team-b", spend: 0.6, requests: 6 }],
-    timeSeries: [
-      { label: "06-11", start: "2026-06-11T00:00:00.000Z", spend: 0.4, requests: 4, prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
-      { label: "06-12", start: "2026-06-12T00:00:00.000Z", spend: 0.8, requests: 8, prompt_tokens: 200, completion_tokens: 100, total_tokens: 300 }
-    ],
+    timeSeries: Array.from({ length: 8 }, (_, index) => ({
+      label: `2026-06-${String(index + 5).padStart(2, "0")}`,
+      start: `2026-06-${String(index + 5).padStart(2, "0")}T00:00:00Z`,
+      spend: index === 7 ? 12.6 : 0, requests: index === 7 ? 17 : 0,
+      prompt_tokens: 0, completion_tokens: 0, total_tokens: 0
+    })),
     range: { timeframe: "7d", bucket: "day", start: "2026-06-11T00:00:00.000Z", end: "2026-06-12T23:00:00.000Z" },
     failedTotal: 1,
     failedAttempts: [{ model: "missing-model", reason: "Auth rejected", requests: 1, lastSeen: recent[0].startTime }],
@@ -760,8 +762,11 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
     const pageNumber = Number(url.searchParams.get("page") || 1);
     const status = url.searchParams.get("status");
     const logs = status ? recent.filter((row) => row.status === status) : recent;
+    const timeSeries = url.searchParams.get("timeframe") === "all"
+      ? [{ ...summary.timeSeries[7], label: "2026-06", start: "2026-06-01T00:00:00Z" }]
+      : summary.timeSeries;
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
-      ...summary, keyLabel: url.pathname.includes("/keys/") ? "Production app" : null,
+      ...summary, timeSeries, keyLabel: url.pathname.includes("/keys/") ? "Production app" : null,
       recentTotal: logs.length, recent: logs.slice((pageNumber - 1) * 10, pageNumber * 10)
     }) });
   });
@@ -771,8 +776,19 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   await expect(page.getByRole("heading", { name: "Stats" })).toBeVisible();
   await expect(page.getByLabel("Timeframe")).toHaveValue("7d");
   await expect(page.getByLabel("Group by")).toHaveValue("day");
-  await expect(page.getByRole("img", { name: "Spend over time" })).toBeVisible();
-  await expect(page.getByRole("img", { name: "Requests over time" })).toBeVisible();
+  for (const label of ["Keys used", "Teams used", "Models used"]) {
+    const card = page.locator(".metric").filter({ has: page.getByText(label, { exact: true }) });
+    await expect(card.locator("strong")).toHaveText("2");
+    await expect(card).toContainText("With successful requests in this period");
+  }
+  async function expectTimeCharts() {
+    for (const name of ["Spend over time", "Requests over time"]) {
+      const chart = page.getByRole("img", { name });
+      await expect(chart.locator(".time-axis-label")).toHaveText(["2026-06-05", "2026-06-08", "2026-06-12"]);
+      await expect(chart.locator(".line-chart-point")).toHaveCount(8);
+    }
+  }
+  await expectTimeCharts();
   const usageOverTime = page.getByRole("region", { name: "Usage over time" });
   await expect(usageOverTime.getByText("UTC")).toBeVisible();
   await usageOverTime.locator(".line-chart-point").first().hover();
@@ -824,6 +840,9 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/export\.csv\?[^"]*timeframe=/);
   await page.getByRole("link", { name: "Download CSV" }).click();
   await expect(page.getByRole("alert")).toContainText("50,000 requests");
+  await page.getByLabel("Timeframe").selectOption("all");
+  await expect(page.getByLabel("Group by")).toHaveValue("month");
+  await expect(page.getByRole("img", { name: "Requests over time" }).locator(".time-axis-label")).toHaveText(["2026-06"]);
   await page.getByLabel("Timeframe").selectOption("30d");
   await expect(page.getByLabel("Group by")).toHaveValue("day");
   await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/export\.csv\?[^"]*timeframe=/);
@@ -840,6 +859,7 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   await expect(page.getByText("API key")).toBeVisible();
   await expect(page.locator(".detail-heading strong")).toHaveText("Production app");
   await expect(page.getByRole("img", { name: "Key spend by model" })).toBeVisible();
+  await expectTimeCharts();
   await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/keys\/key-a\/export\.csv\?[^"]*timeframe=/);
   await expect(page.getByText("Recent key spend logs")).toBeVisible();
   await page.getByRole("button", { name: "Back to stats" }).click();
@@ -849,6 +869,7 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   await expect(page.locator(".detail-heading").getByText("Team", { exact: true })).toBeVisible();
   await expect(page.locator(".detail-heading code")).toHaveText("team-a");
   await expect(page.getByRole("img", { name: "Team spend by key" })).toBeVisible();
+  await expectTimeCharts();
   await expect(page.getByRole("img", { name: "Requests by model" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/teams\/team-a\/export\.csv\?[^"]*timeframe=/);
   await expect(page.getByText("Recent team spend logs")).toBeVisible();

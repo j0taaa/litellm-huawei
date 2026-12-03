@@ -82,8 +82,10 @@ export class SqlStats {
     const requestedModel = `COALESCE(NULLIF(l.metadata->>'original_model_group', ''), NULLIF(l.model_group, ''),
                                     NULLIF(l.model, ''), 'Unknown')`;
     const teamId = `COALESCE(NULLIF(l.team_id, ''), 'none')`;
-    const clauses = [`l."startTime" <= (now() AT TIME ZONE 'UTC') + interval '2 minutes'`];
-    if (timeframe !== "all") clauses.push(`l."startTime" >= (now() AT TIME ZONE 'UTC') - ${parameter(hoursByTimeframe[timeframe])}::int * interval '1 hour'`);
+    const nowUtc = "(now() AT TIME ZONE 'UTC')";
+    const windowStart = timeframe === "all" ? null : `${nowUtc} - ${parameter(hoursByTimeframe[timeframe])}::int * interval '1 hour'`;
+    const clauses = [`l."startTime" <= ${nowUtc} + interval '2 minutes'`];
+    if (windowStart) clauses.push(`l."startTime" >= ${windowStart}`);
     if (options.includeNonLlm !== "true") {
       clauses.push(`(l.call_type = ANY(${parameter([...inferenceCalls, ...searchCalls])}::text[]) OR l.call_type ~ ':(streamGenerateContent|generateContent)$')`);
     }
@@ -214,13 +216,17 @@ export class SqlStats {
     }
 
     const shift = zone === "utc8" ? 8 : 0;
-    const bucketStart = `date_trunc(${parameter(bucket)}, started + interval '${shift} hours')`;
+    const bucketSize = parameter(bucket);
+    const localBucket = (utcTime: string) => `date_trunc(${bucketSize}, (${utcTime}) + interval '${shift} hours')`;
+    const bucketStart = localBucket("started");
+    // Use the same rolling window as the log filter, including any successful
+    // requests accepted by its clock-skew allowance in the next bucket.
     const totalGroup = `GROUPING(model_id, key_id, team_id, ${bucketStart}) = 15`;
     const grouped = await this.pool.query<{
       model_id: string | null; key_id: string | null; team_id: string | null; id: string | null;
       name: string; spend: number; requests: number; keys: number; teams: number; models: number;
-      prompt_tokens: number; completion_tokens: number; total_tokens: number;
-      start: string | null; end: string | null; period: string | null;
+      is_total: boolean; start: string | null; end: string | null;
+      time_series: StatsTimeSeriesRow[];
       recent: StatsSummary["recent"];
       failures: StatsFailureRow[]; failed_total: number; key_label: string | null;
     }>(`
@@ -243,6 +249,19 @@ export class SqlStats {
                ${bucketStart} AS bucket_start
         FROM logs WHERE status = 'success'
         GROUP BY GROUPING SETS ((), (model_id), (key_id), (team_id), (bucket_start))
+      ),
+      time_series AS (
+        SELECT to_char(buckets.start, 'YYYY-MM-DD"T"HH24:MI:SS') || '${shift ? "+08:00" : "Z"}' AS start,
+               to_char(buckets.start, '${bucket === "hour" ? "YYYY-MM-DD HH24:MI" : bucket === "month" ? "YYYY-MM" : "YYYY-MM-DD"}') AS label,
+               COALESCE(u.spend, 0) AS spend, COALESCE(u.requests, 0) AS requests,
+               COALESCE(u.prompt_tokens, 0) AS prompt_tokens, COALESCE(u.completion_tokens, 0) AS completion_tokens,
+               COALESCE(u.total_tokens, 0) AS total_tokens
+        FROM generate_series(
+          ${localBucket(windowStart ?? "(SELECT min(started) FROM logs)")},
+          GREATEST(${localBucket(nowUtc)}, (SELECT max(bucket_start) FROM success_usage)),
+          ('1 ' || ${bucketSize})::interval
+        ) AS buckets(start)
+        LEFT JOIN success_usage u ON u.bucket_start = buckets.start
       ),
       failed_groups AS (
         SELECT requested_model AS model, reason, count(*)::int AS requests,
@@ -268,7 +287,7 @@ export class SqlStats {
       SELECT r.*, COALESCE(r.model_id, r.key_id, r.team_id) AS id,
              CASE WHEN r.key_id IS NOT NULL THEN k.name WHEN r.team_id IS NOT NULL THEN ${teamLabel}
                   ELSE r.model_name END AS name,
-             to_char(r.bucket_start, 'YYYY-MM-DD"T"HH24:MI:SS') AS period,
+             CASE WHEN r.is_total THEN COALESCE((SELECT json_agg(s ORDER BY s.start) FROM time_series s), '[]'::json) END AS time_series,
              CASE WHEN r.is_total
                THEN COALESCE((SELECT json_agg(recent) FROM (${ordered(`LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`)}) recent), '[]'::json)
              END AS recent,
@@ -280,23 +299,17 @@ export class SqlStats {
                (SELECT key_id FROM key_names WHERE token_id = ${keyParameter}), ${keyParameter}))` : "NULL"} AS key_label
       FROM success_usage r LEFT JOIN key_labels k USING (key_id)
       ${teamJoin}
+      WHERE r.bucket_start IS NULL
       ORDER BY spend DESC, id
     `, values);
 
-    const total = grouped.rows.find((row) => row.id === null && row.period === null)!;
+    const total = grouped.rows.find((row) => row.is_total)!;
     const rows = (field: "model_id" | "key_id" | "team_id"): StatsBreakdownRow[] => grouped.rows
       .filter((row) => row[field] !== null)
       .map(({ id, name, spend, requests }) => ({ id: id!, name, spend, requests }));
-    const timeSeries: StatsTimeSeriesRow[] = grouped.rows.flatMap((row) => {
-      if (!row.period) return [];
-      const { spend, requests, prompt_tokens, completion_tokens, total_tokens } = row;
-      const label = bucket === "hour" ? row.period.slice(5, 13).replace("T", " ")
-        : bucket === "month" ? row.period.slice(0, 7) : row.period.slice(0, 10);
-      return [{ label, start: row.period + (shift ? "+08:00" : "Z"), spend, requests, prompt_tokens, completion_tokens, total_tokens }];
-    }).sort((a, b) => a.start.localeCompare(b.start));
     return {
       totals: { spend: total.spend, requests: total.requests, keys: total.keys, teams: total.teams, models: total.models },
-      byModel: rows("model_id"), byKey: rows("key_id"), byTeam: rows("team_id"), timeSeries,
+      byModel: rows("model_id"), byKey: rows("key_id"), byTeam: rows("team_id"), timeSeries: total.time_series,
       range: { timeframe, bucket, start: total.start, end: total.end },
       keyLabel: total.key_label ?? (key === dashboardKeyId ? "Dashboard sessions" : null),
       failedTotal: total.failed_total, failedAttempts: total.failures,

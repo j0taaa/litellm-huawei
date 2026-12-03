@@ -21,6 +21,7 @@ export function StatsPage({ scope, onNavigate, onBack }: StatsProps) {
   const [page, setPage] = useState(1);
   const [exportError, setExportError] = useState("");
   const zoneLabel = zone === "utc8" ? "UTC+8" : "UTC";
+  const usageDescription = "With successful requests in this period";
   const query = new URLSearchParams({ timeframe, bucket, zone, includeNonLlm: String(includeNonLlm), page: String(page) });
   if (status !== "all") query.set("status", status);
   const path = "/api/stats" + (scope ? `/${scope.type}s/${encodeURIComponent(scope.id)}` : "");
@@ -77,9 +78,9 @@ export function StatsPage({ scope, onNavigate, onBack }: StatsProps) {
         <div className="metrics">
           <Metric icon={<DollarSign size={18} />} tone="green" label="Spend" value={currency(data.totals.spend)} />
           <Metric icon={<Activity size={18} />} tone="blue" label="Requests" value={data.totals.requests.toLocaleString()} />
-          <Metric icon={<KeyRound size={18} />} tone="amber" label="Keys" value={data.totals.keys.toLocaleString()} />
-          <Metric icon={<Users size={18} />} tone="violet" label="Teams" value={data.totals.teams.toLocaleString()} />
-          <Metric icon={<Layers3 size={18} />} tone="rose" label="Models" value={data.totals.models.toLocaleString()} />
+          <Metric icon={<KeyRound size={18} />} tone="amber" label="Keys used" value={data.totals.keys.toLocaleString()} description={usageDescription} />
+          <Metric icon={<Users size={18} />} tone="violet" label="Teams used" value={data.totals.teams.toLocaleString()} description={usageDescription} />
+          <Metric icon={<Layers3 size={18} />} tone="rose" label="Models used" value={data.totals.models.toLocaleString()} description={usageDescription} />
         </div>
         <StatsCharts spendTitle={scope?.type === "key" ? "Key spend by model" : scope?.type === "team" ? "Team spend by key" : "Spend by team"}
           spendRows={scope?.type === "key" ? data.byModel : scope?.type === "team" ? data.byKey : data.byTeam}
