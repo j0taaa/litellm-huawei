@@ -6,6 +6,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 from pathlib import Path
 from typing import Any
 
@@ -65,29 +66,61 @@ def resolve_env_refs_for_litellm(payload: dict[str, Any]) -> dict[str, Any]:
     return resolved
 
 
+def _can_adopt(existing: dict[str, Any], desired: dict[str, Any]) -> bool:
+    info = existing.get("model_info") or {}
+    params = existing.get("litellm_params") or {}
+    candidate = desired["litellm_params"]
+    name = desired["model_name"]
+    return (
+        info.get("db_model") is True
+        and info.get("key") == name
+        and (info.get("huawei_maas") or {}).get("id") == name
+        and existing.get("model_name") == name
+        and params.get("model") in (candidate["model"], "openai/" + candidate["model"])
+        and params.get("custom_llm_provider") == candidate.get("custom_llm_provider")
+        and params.get("api_base") == candidate.get("api_base")
+    )
+
+
 def seed_models(base_url: str, master_key: str, seed_path: Path) -> None:
     models = json.loads(seed_path.read_text(encoding="utf-8"))
-    info = request_json(base_url, "/model/info", master_key)
-    for item in info.get("data", []):
-        model_info = item.get("model_info") or {}
-        if model_info.get("huawei_maas"):
-            request_json(base_url, "/model/delete", master_key, method="POST", payload={"id": model_info["id"]})
-
-    for model in models:
-        model = json.loads(json.dumps(model))
+    if not isinstance(models, list) or not models:
+        raise ValueError("model seed must contain at least one model")
+    desired = {}
+    for source in models:
+        model = resolve_env_refs_for_litellm(source)
         model_id = "huawei-maas-" + model["model_name"].replace(".", "-")
-        request_json(
-            base_url,
-            "/model/delete",
-            master_key,
-            method="POST",
-            payload={"id": model_id},
-            ignore_statuses={400, 404},
-        )
-        model["model_info"]["id"] = model_id
-        model["model_info"]["db_model"] = True
-        request_json(base_url, "/model/new", master_key, method="POST", payload=resolve_env_refs_for_litellm(model))
+        if model_id in desired:
+            raise ValueError(f"duplicate deployment ID: {model_id}")
+        model["model_info"].update(id=model_id, db_model=True, huawei_catalog_managed=True)
+        desired[model_id] = model
+
+    info = request_json(base_url, "/model/info", master_key)
+    existing = {
+        item["model_info"]["id"]: item
+        for item in info.get("data", [])
+        if (item.get("model_info") or {}).get("id")
+    }
+    for model_id, model in desired.items():
+        old = existing.get(model_id)
+        if old and old["model_info"].get("huawei_catalog_managed") is not True and not _can_adopt(old, model):
+            raise ValueError(f"a custom deployment uses catalog ID {model_id}")
+
+    for model_id, model in desired.items():
+        if model_id in existing:
+            del model["model_info"]["id"]
+            path = "/model/" + quote(model_id, safe="") + "/update"
+            request_json(base_url, path, master_key, method="PATCH", payload=model)
+        else:
+            request_json(base_url, "/model/new", master_key, method="POST", payload=model)
         print(f"seeded Huawei MaaS model {model['model_name']}", flush=True)
+
+    for model_id, model in existing.items():
+        if model_id not in desired and model["model_info"].get("huawei_catalog_managed") is True:
+            request_json(
+                base_url, "/model/delete", master_key, method="POST",
+                payload={"id": model_id}, ignore_statuses={404},
+            )
 
 
 def main() -> None:
