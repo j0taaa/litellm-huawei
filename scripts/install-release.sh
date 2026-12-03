@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 077
 
 INSTALL_DIR="${INSTALL_DIR:-huawei-litellm-ui}"
 BASE_URL="${BASE_URL:-https://raw.githubusercontent.com/j0taaa/litellm-huawei/main}"

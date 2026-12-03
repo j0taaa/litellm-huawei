@@ -9,7 +9,7 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
   await page.goto("/stats");
   await expect(page.getByRole("heading", { name: "LiteLLM Access" })).toBeVisible();
   await page.getByLabel("Username").fill("admin");
-  await page.getByLabel("Password").fill("sk-huawei-maas-local");
+  await page.getByLabel("Password").fill(process.env.UI_TEST_PASSWORD ?? "sk-huawei-maas-local");
   await page.getByRole("button", { name: "Sign in" }).click();
 
   await expect(page.getByRole("heading", { name: "Stats" })).toBeVisible();
@@ -581,7 +581,7 @@ test("direct route keeps destination after login", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "LiteLLM Access" })).toBeVisible();
   await expect(page).toHaveURL(/\/keys$/);
   await page.getByLabel("Username").fill("admin");
-  await page.getByLabel("Password").fill("sk-huawei-maas-local");
+  await page.getByLabel("Password").fill(process.env.UI_TEST_PASSWORD ?? "sk-huawei-maas-local");
   await page.getByRole("button", { name: "Sign in" }).click();
 
   await expect(page.getByRole("heading", { name: "Keys" })).toBeVisible();
@@ -654,7 +654,7 @@ test("manages LiteLLM search tools", async ({ page }) => {
 
   await page.goto("/search-tools");
   await page.getByLabel("Username").fill("admin");
-  await page.getByLabel("Password").fill("sk-huawei-maas-local");
+  await page.getByLabel("Password").fill(process.env.UI_TEST_PASSWORD ?? "sk-huawei-maas-local");
   await page.getByRole("button", { name: "Sign in" }).click();
 
   await expect(page.getByRole("heading", { name: "Search Tools" })).toBeVisible();
@@ -733,7 +733,7 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
 
   await page.goto("/stats");
   await page.getByLabel("Username").fill("admin");
-  await page.getByLabel("Password").fill("sk-huawei-maas-local");
+  await page.getByLabel("Password").fill(process.env.UI_TEST_PASSWORD ?? "sk-huawei-maas-local");
   await page.getByRole("button", { name: "Sign in" }).click();
 
   await expect(page.getByRole("heading", { name: "Stats" })).toBeVisible();
@@ -825,7 +825,7 @@ test("test page persists selected model and clears chat history", async ({ page 
   await page.goto("/test");
   await expect(page.getByRole("heading", { name: "LiteLLM Access" })).toBeVisible();
   await page.getByLabel("Username").fill("admin");
-  await page.getByLabel("Password").fill("sk-huawei-maas-local");
+  await page.getByLabel("Password").fill(process.env.UI_TEST_PASSWORD ?? "sk-huawei-maas-local");
   await page.getByRole("button", { name: "Sign in" }).click();
 
   await expect(page.getByRole("heading", { name: "Test" })).toBeVisible();

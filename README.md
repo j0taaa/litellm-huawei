@@ -4,7 +4,15 @@ Self-hosted LiteLLM environment and simpler management UI for Huawei Cloud MaaS.
 
 ## Quick Start
 
-Use the published containers when you only want to run the stack:
+The [self-hosting tutorial](https://litellm.hwctools.site/) provides a source archive with LiteLLM v1.112.1. From a checkout, populate `.env` with your Huawei API key and generated API, encryption, and database secrets. Set the dashboard password before starting the stack:
+
+```sh
+chmod 600 .env
+./scripts/set-admin-password.sh --prepare
+docker compose up -d --build
+```
+
+Published containers use the image set built by GitHub Actions:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/j0taaa/litellm-huawei/main/scripts/install-release.sh | sh
@@ -41,7 +49,7 @@ Clone this repository only if you want to develop the project or build images lo
 
 - `config-sync` fetches the Huawei MaaS catalog and writes `generated/config.yaml`, `generated/huawei_catalog.json`, and `generated/model_seed.json`.
 - `db` runs Postgres for LiteLLM keys, teams, budgets, usage, models, and admin state.
-- `litellm` starts from a small custom image layered on `ghcr.io/berriai/litellm-database:main-latest`, adds `asyncpg` for the quota callback, and runs with `STORE_MODEL_IN_DB=True`.
+- `litellm` starts from a small custom image layered on `ghcr.io/berriai/litellm:v1.112.1`, adds `asyncpg` for the quota callback, and runs with `STORE_MODEL_IN_DB=True`.
 - `model-seed` waits for LiteLLM health, deletes existing DB-backed Huawei MaaS models, and recreates them in LiteLLM’s DB from the latest catalog seed.
 - `maas-ui` provides Huawei LiteLLM UI for LiteLLM login, key management, team management, model management, prompt policies, testing, and usage stats.
 - Each Huawei model routes to the MaaS OpenAI-compatible endpoint with `model: <huawei-model-id>` and `custom_llm_provider: openai`.
@@ -62,7 +70,9 @@ Recommended:
 
 Optional:
 
+- `HOST_BIND`: host address for both published ports. Use `127.0.0.1` for local access.
 - `HOST_PORT`: local host port, default `4000`.
+- `UI_USERNAME`, `UI_PASSWORD`: credentials shared by both dashboards. The username defaults to `admin`. Set a dedicated password with `./scripts/set-admin-password.sh`, which applies it by recreating the proxy. The master key is used for dashboard login when no password is configured.
 - `CATALOG_URL`: catalog source, default `https://catalog.hwctools.site/models`.
 - `LITELLM_LOG`: LiteLLM log level, default `INFO`.
 - `HUAWEI_TOKEN_BUDGET_DEFAULT_COMPLETION_RESERVE`: estimated completion-token reservation when a request does not set `max_tokens`, default `4096`.
@@ -93,7 +103,10 @@ For local development from a checkout:
 
 ```sh
 cp .env.example .env
-docker compose up -d
+chmod 600 .env
+# Populate .env with your API key and generated secrets.
+./scripts/set-admin-password.sh --prepare
+docker compose up -d --build
 ```
 
 Generate config locally:

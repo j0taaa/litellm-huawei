@@ -45,7 +45,7 @@ services:
       config-sync:
         condition: service_completed_successfully
     ports:
-      - "${HOST_PORT:-4000}:4000"
+      - "${HOST_BIND:-0.0.0.0}:${HOST_PORT:-4000}:4000"
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-litellm}:${POSTGRES_PASSWORD:-litellm-password-change-me}@db:5432/${POSTGRES_DB:-litellm}
       HUAWEI_MAAS_API_KEY: ${HUAWEI_MAAS_API_KEY:?set HUAWEI_MAAS_API_KEY in .env}
@@ -53,6 +53,8 @@ services:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-huawei-maas-local}
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?set LITELLM_SALT_KEY in .env}
       LITELLM_LOG: ${LITELLM_LOG:-INFO}
+      UI_USERNAME: ${UI_USERNAME:-admin}
+      UI_PASSWORD: ${UI_PASSWORD:-${LITELLM_MASTER_KEY:-sk-huawei-maas-local}}
       STORE_MODEL_IN_DB: "True"
     volumes:
       - huawei_generated:/app/generated:ro
@@ -99,7 +101,7 @@ services:
       litellm:
         condition: service_healthy
     ports:
-      - "${UI_PORT:-3002}:3001"
+      - "${HOST_BIND:-0.0.0.0}:${UI_PORT:-3002}:3001"
     environment:
       NODE_ENV: production
       UI_PORT: 3001

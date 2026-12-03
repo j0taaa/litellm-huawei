@@ -15,6 +15,8 @@ def write_atomic(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
         handle.write(content)
+        # LiteLLM runs under a different UID. Generated files contain env references.
+        os.fchmod(handle.fileno(), 0o644)
         temp_name = handle.name
     os.replace(temp_name, path)
 
