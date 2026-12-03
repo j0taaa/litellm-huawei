@@ -76,6 +76,8 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
   });
 
   afterAll(async () => {
+    await pool.query("DELETE FROM prompt_policies WHERE id LIKE $1", [`${prefix}%`]);
+    await pool.query("DELETE FROM prompt_skills WHERE id LIKE $1", [`${prefix}%`]);
     await pool.query('DELETE FROM "LiteLLM_SpendLogs" WHERE request_id LIKE $1', [`${prefix}%`]);
     await pool.query('DELETE FROM "LiteLLM_VerificationToken" WHERE user_id = ANY($1::text[])', [[admin, internal, nextOwner]]);
     await pool.query('DELETE FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[])', [[admin, internal, nextOwner]]);
@@ -125,6 +127,25 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
     expect((await app.inject({ url: "/api/session", cookies })).statusCode).toBe(401);
   });
 
+  it("returns the accepted login name after signing in and reloading a session", async () => {
+    const token = await new SignJWT({ user_id: admin, key: tokenFor(admin), user_role: "proxy_admin" })
+      .setProtectedHeader({ alg: "HS256" }).setExpirationTime(clock + 3600)
+      .sign(new TextEncoder().encode(config.litellmMasterKey));
+    login.mockResolvedValueOnce({ token });
+    const response = await signIn("owner-alias", "correct");
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ username: "owner-alias", userId: admin });
+
+    const cookies = { maas_ui_session: response.cookies[0].value };
+    const app = await appPromise;
+    const restored = await app.inject({ url: "/api/session", cookies });
+    expect(restored.json()).toMatchObject({ username: "owner-alias", userId: admin });
+
+    await pool.query("UPDATE maas_ui_sessions SET username = NULL WHERE id_hash = $1", [hashKey(cookies.maas_ui_session)]);
+    const legacy = await app.inject({ url: "/api/session", cookies });
+    expect(legacy.json()).toMatchObject({ username: null, userId: admin });
+  });
+
   it("guards admin routes before access and leaves policy, skill and assignment tables unchanged", async () => {
     const app = await appPromise;
     const counts = () => pool.query(`
@@ -149,6 +170,48 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
     }
     expect(await counts()).toEqual(before);
     expect(request.mock.calls).toHaveLength(calls);
+  });
+
+  it("keeps search tool credentials server-side and blocks updates that would clear them", async () => {
+    const app = await appPromise;
+    const url = "/api/search-tools";
+    const id = `${prefix}-search-tool`;
+    const credentials = { api_key: "plain-provider-secret", extra_credential: "another-provider-secret" };
+    const tool = {
+      search_tool_id: id, search_tool_name: id,
+      litellm_params: { search_provider: "tavily", timeout: 5, ...credentials }
+    };
+    await pool.query(`
+      INSERT INTO "LiteLLM_SearchToolsTable" (search_tool_id, search_tool_name, litellm_params, updated_at)
+      VALUES ($1, $1, $2, now())
+    `, [id, { api_key: "stored-ciphertext" }]);
+    intercept = async (path) => {
+      if (path === "/search_tools/list") return { search_tools: [tool] };
+      if (path === "/search_tools" || path === `/search_tools/${id}`) return tool;
+    };
+    const options = { headers: { origin }, cookies: { maas_ui_session: adminCookie } };
+    const payload = { search_tool_name: id, litellm_params: { search_provider: "tavily" } };
+    try {
+      const blocked = await app.inject({ ...options, url: `${url}/${id}`, method: "PUT", payload });
+      expect(blocked.statusCode).toBe(400);
+      for (const response of [
+        await app.inject({ ...options, url }),
+        await app.inject({ ...options, url, method: "POST", payload }),
+        await app.inject({ ...options, url: `${url}/${id}`, method: "PUT", payload: {
+          ...payload, litellm_params: { ...payload.litellm_params, api_key: "replacement-provider-key" }
+        } })
+      ]) {
+        expect(response.statusCode).toBe(200);
+        const body = response.json();
+        expect(body.search_tools?.[0] ?? body).toMatchObject({
+          has_api_key: true, litellm_params: { search_provider: "tavily", timeout: 5 }
+        });
+        for (const credential of Object.values(credentials)) expect(response.body).not.toContain(credential);
+      }
+    } finally {
+      intercept = undefined;
+      await pool.query('DELETE FROM "LiteLLM_SearchToolsTable" WHERE search_tool_id = $1', [id]);
+    }
   });
 
   it("validates regex before propagation and rolls back policy and skill writes on an upstream failure", async () => {

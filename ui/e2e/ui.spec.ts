@@ -604,14 +604,16 @@ test("manages LiteLLM search tools", async ({ page }) => {
   let searchTools: SearchTool[] = [{
     search_tool_id: "tool-db",
     search_tool_name: "perplexity-search",
-    litellm_params: { search_provider: "perplexity", api_key: "sk-***", api_base: "https://api.perplexity.ai" },
+    has_api_key: true,
+    litellm_params: { search_provider: "perplexity", api_base: "https://api.perplexity.ai" },
     search_tool_info: { description: "Perplexity tool" },
     created_at: "2026-06-18T12:00:00Z",
     updated_at: "2026-06-18T12:30:00Z",
     is_from_config: false
   }, {
     search_tool_name: "config-search",
-    litellm_params: { search_provider: "tavily", api_key: "tvly-***" },
+    has_api_key: true,
+    litellm_params: { search_provider: "tavily" },
     search_tool_info: { description: "Config tool" },
     is_from_config: true
   }];
@@ -707,14 +709,17 @@ test("manages LiteLLM search tools", async ({ page }) => {
   await expect(page.getByLabel("Search provider")).toHaveValue("perplexity");
   await page.getByLabel("Search tool name").fill("edited-search");
   await page.getByLabel("Description").fill("Edited description");
+  await expect(page.getByRole("dialog").getByRole("button", { name: "Save changes" })).toBeDisabled();
+  await page.getByLabel("API key").fill("replacement-provider-key");
   await page.getByRole("dialog").getByRole("button", { name: "Save changes" }).click();
   expect(updatePayload).toMatchObject({
     search_tool_name: "edited-search",
-    litellm_params: { search_provider: "perplexity", api_base: "https://api.perplexity.ai" },
+    litellm_params: { search_provider: "perplexity", api_base: "https://api.perplexity.ai", api_key: "replacement-provider-key" },
     search_tool_info: { description: "Edited description" }
   });
 
   await page.getByRole("row", { name: /edited-search/ }).getByTitle("Delete search tool").click();
+  await page.getByRole("dialog", { name: "Delete search tool?" }).getByRole("button", { name: "Delete", exact: true }).click();
   await expect.poll(() => deleteUrl).toContain("/api/search-tools/tool-db");
 });
 

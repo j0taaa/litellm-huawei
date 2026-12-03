@@ -1,19 +1,23 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { Activity, DollarSign, Download, RefreshCcw, ShieldCheck, Sparkles, TrendingUp, X } from "lucide-react";
-import type { StatsBreakdownRow, StatsLogStatus, StatsTimeSeriesRow } from "../shared/types";
+import type { StatsBreakdownRow, StatsLogStatus, StatsTimeSeriesRow, TeamRow } from "../shared/types";
 import type { Tone } from "./types";
-import { ApiError, useKeys } from "./api";
+import { ApiError, messageFor, useKeys, useResource } from "./api";
 import { keyIdentifier, normalizeKeyRow } from "./form-state";
 import { currency, formatCell } from "./utils";
 
-export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+export function Modal({ title, onClose, children, className, describedBy, busy = false }: {
+  title: string; onClose: () => void; children: React.ReactNode; className?: string; describedBy?: string; busy?: boolean;
+}) {
   const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const current = dialog.current!;
     const opener = document.activeElement;
     current.showModal();
-    current.querySelector<HTMLElement>("form input:not([type=checkbox]), form textarea, form select")?.focus();
+    const initial = current.querySelector<HTMLElement>("[data-initial-focus]") ??
+      current.querySelector<HTMLElement>("form input:not([type=checkbox]), form textarea, form select");
+    initial?.focus();
     return () => {
       current.close();
       if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
@@ -21,7 +25,7 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
   }, []);
 
   return (
-    <dialog ref={dialog} className="modal" aria-modal="true" aria-labelledby={titleId}
+    <dialog ref={dialog} className={className ? `modal ${className}` : "modal"} aria-modal="true" aria-labelledby={titleId} aria-describedby={describedBy}
       onKeyDown={(event) => {
         if (event.key !== "Tab") return;
         const focusable = [...event.currentTarget.querySelectorAll<HTMLElement>(
@@ -32,23 +36,53 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
         if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
         if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
       }}
-      onCancel={(event) => { event.preventDefault(); onClose(); }}
+      onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
       onClick={(event) => {
-        if (event.target !== event.currentTarget) return;
+        if (busy || event.target !== event.currentTarget) return;
         const bounds = event.currentTarget.getBoundingClientRect();
         if (event.clientX < bounds.left || event.clientX > bounds.right ||
             event.clientY < bounds.top || event.clientY > bounds.bottom) onClose();
       }}>
-      <div className="modal-header"><h2 id={titleId}>{title}</h2><button type="button" className="icon" onClick={onClose} aria-label="Close"><X size={18} /></button></div>
+      <div className="modal-header"><h2 id={titleId}>{title}</h2><button type="button" className="icon" onClick={onClose} aria-label="Close" disabled={busy}><X size={18} /></button></div>
       {children}
     </dialog>
   );
 }
 
+export function DeleteConfirmation({ name, resource, onClose, onDelete }: {
+  name: string; resource: string; onClose: () => void; onDelete: () => Promise<void>;
+}) {
+  const descriptionId = useId();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function confirm() {
+    setBusy(true);
+    setError("");
+    try {
+      await onDelete();
+      onClose();
+    } catch (failure) {
+      setError(messageFor(failure));
+      setBusy(false);
+    }
+  }
+
+  return <Modal title={`Delete ${resource}?`} onClose={onClose} busy={busy} describedBy={descriptionId} className="gateway-resource-dialog delete-confirmation">
+    <div className="modal-stack">
+      <p id={descriptionId}>Delete <strong>{name}</strong> permanently?</p>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="modal-actions">
+        <button type="button" className="secondary" disabled={busy} onClick={onClose} data-initial-focus>Cancel</button>
+        <button type="button" className="primary delete-button" disabled={busy} onClick={confirm}>{busy ? "Deleting" : "Delete"}</button>
+      </div>
+    </div>
+  </Modal>;
+}
+
 export function ResourceError({ error, retry }: { error: Error; retry: () => void }) {
   return <div className="error" role="alert">
     <p>{error instanceof ApiError && error.status === 403 ? "Access denied. " : ""}{error.message}</p>
-    {!(error instanceof ApiError && error.status === 403) && <button className="secondary" onClick={retry}>Retry</button>}
+    {!(error instanceof ApiError && error.status === 403) && <button type="button" className="secondary" onClick={retry}>Retry</button>}
   </div>;
 }
 
@@ -65,18 +99,38 @@ export function KeyAssignments({ selected, onToggle }: { selected: string[]; onT
   const [search, setSearch] = useState("");
   const resource = useKeys(page, search);
   const keys = resource.data?.keys || resource.data?.data || [];
+  const pages = Math.max(1, resource.data?.total_pages ?? page);
   return <fieldset className="model-access">
+    <legend className="field-label">Assign to keys</legend>
     <label>Search keys<input type="search" value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} /></label>
-    <small>{selected.length} selected across all pages</small>
-    {resource.error ? <ResourceError error={resource.error} retry={resource.reload} /> : resource.loading ? <p>Loading keys</p> :
+    <small role="status">{selected.length} selected across all pages</small>
+    {resource.error ? <ResourceError error={resource.error} retry={resource.reload} /> : resource.loading ? <p role="status">Loading keys</p> :
+      keys.length === 0 ? <p className="field-note compact">{search.trim() ? "No matching keys." : "No keys available."}</p> :
       <div className="model-checks">{keys.map((key) => {
         const id = keyIdentifier(key);
+        const { key_alias, key_name } = normalizeKeyRow(key);
         return id && <label className="model-check" key={id}>
           <input type="checkbox" checked={selected.includes(id)} onChange={() => onToggle(id)} />
-          <span>{normalizeKeyRow(key).key_alias || normalizeKeyRow(key).key_name || id}</span>
+          <span>{key_alias || key_name || id}</span>
         </label>;
       })}</div>}
-    <Pagination page={page} pages={Math.max(1, resource.data?.total_pages ?? page)} onPage={setPage} />
+    {pages > 1 && <Pagination page={page} pages={pages} onPage={setPage} />}
+  </fieldset>;
+}
+
+export function TeamAssignments({ selected, onToggle }: { selected: string[]; onToggle: (id: string) => void }) {
+  const resource = useResource<TeamRow[] | { teams?: TeamRow[]; data?: TeamRow[] }>("/api/teams");
+  const teams = Array.isArray(resource.data) ? resource.data : resource.data?.teams || resource.data?.data || [];
+  return <fieldset className="model-access">
+    <legend className="field-label">Assign to teams</legend>
+    {resource.error ? <ResourceError error={resource.error} retry={resource.reload} /> : resource.loading ? <p role="status">Loading teams</p> :
+      teams.length === 0 ? <p className="field-note compact">No teams available.</p> :
+      <div className="model-checks">{teams.map((team) => (
+        <label className="model-check" key={team.team_id}>
+          <input type="checkbox" checked={selected.includes(team.team_id)} onChange={() => onToggle(team.team_id)} />
+          <span>{team.team_alias || team.team_id}</span>
+        </label>
+      ))}</div>}
   </fieldset>;
 }
 

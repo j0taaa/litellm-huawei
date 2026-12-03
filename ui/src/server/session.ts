@@ -51,9 +51,11 @@ export class SessionStore {
         token_hash text NOT NULL,
         upstream_key text NOT NULL,
         user_id text NOT NULL,
+        username text,
         requires_password_change boolean NOT NULL,
         expires_at timestamptz NOT NULL
       );
+      ALTER TABLE maas_ui_sessions ADD COLUMN IF NOT EXISTS username text;
       CREATE INDEX IF NOT EXISTS maas_ui_sessions_expiry ON maas_ui_sessions (expires_at)
     `);
     // Erase legacy plaintext rows. A rotated key cannot decrypt rows from an older key ID.
@@ -69,10 +71,10 @@ export class SessionStore {
     await this.pool.query("DELETE FROM maas_ui_sessions WHERE expires_at <= now()");
     await this.pool.query(`
       INSERT INTO maas_ui_sessions
-        (id_hash, token_hash, upstream_key, user_id, requires_password_change, expires_at)
-      VALUES ($1, $2, $3, $4, $5, $6)
+        (id_hash, token_hash, upstream_key, user_id, username, requires_password_change, expires_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
     `, [sessionHash, hashKey(session.litellmKey), this.encrypt(session.litellmKey, sessionHash),
-      session.userId, session.requiresPasswordChange, session.expiresAt]);
+      session.userId, session.username, session.requiresPasswordChange, session.expiresAt]);
     return id;
   }
 
@@ -80,7 +82,7 @@ export class SessionStore {
     if (!id || !/^[A-Za-z0-9_-]{43}$/.test(id)) return undefined;
     const sessionHash = hashKey(id);
     const result = await this.pool.query<UiSession>(`
-      SELECT s.user_id AS "userId", u.user_email AS "userEmail", u.user_role AS "userRole",
+      SELECT s.user_id AS "userId", s.username, u.user_email AS "userEmail", u.user_role AS "userRole",
              s.upstream_key AS "litellmKey", s.expires_at AS "expiresAt",
              (s.requires_password_change OR COALESCE(u.password_reset_required, false)) AS "requiresPasswordChange"
       FROM maas_ui_sessions s

@@ -1,6 +1,7 @@
 export type SessionUser = {
   userId: string;
   userEmail?: string | null;
+  username?: string | null;
   userRole: string;
   requiresPasswordChange?: boolean;
 };
@@ -144,6 +145,7 @@ export type SearchToolInfo = {
 export type SearchTool = {
   search_tool_id?: string;
   search_tool_name: string;
+  has_api_key?: boolean;
   litellm_params: SearchToolLiteLLMParams;
   search_tool_info?: SearchToolInfo;
   created_at?: string;

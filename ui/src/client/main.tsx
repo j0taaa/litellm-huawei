@@ -1,9 +1,9 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { BarChart3, BrainCircuit, ExternalLink, KeyRound, Layers3, LogOut, Menu, MessageSquare, Regex, Search, Users } from "lucide-react";
+import { BarChart3, BrainCircuit, ExternalLink, KeyRound, Layers3, LogOut, Menu, MessageSquare, Regex, Search, Users, X } from "lucide-react";
 import type { HuaweiCallbackStatus, SessionUser } from "../shared/types";
 import { HuaweiCallbackNotice } from "./huawei-callback-notice";
-import { api, messageFor, useResource } from "./api";
+import { api, ApiError, messageFor, useResource } from "./api";
 import { KeysPage } from "./pages/keys-page";
 import { KeyStatsPage, StatsPage, TeamStatsPage } from "./pages/stats-pages";
 import { ModelsPage } from "./pages/models-page";
@@ -31,6 +31,7 @@ function App() {
   const [loading, setLoading] = useState(true);
   const { route, navigate } = useRoute();
   const [sessionMessage, setSessionMessage] = useState("");
+  const [lastUsername, setLastUsername] = useState("admin");
   const config = useResource<{ litellmUiUrl: string }>("/api/config");
   const capabilities = useResource<{ huaweiCallback: HuaweiCallbackStatus }>(
     session && !session.requiresPasswordChange ? "/api/capabilities" : null
@@ -65,14 +66,26 @@ function App() {
       .finally(() => setLoading(false));
   }, []);
 
-  if (loading) return <div className="boot">Loading</div>;
-  if (!session) return <Login notice={sessionMessage} onLogin={(nextSession) => { setSessionMessage(""); setSession(nextSession); }} />;
+  const activeRoute = activeNavRoute(route);
+  const pageTitle = loading ? "" : !session ? "Sign in" : session.requiresPasswordChange ? "Change password"
+    : route.startsWith("/stats/keys/") ? "Key stats" : route.startsWith("/stats/teams/") ? "Team stats"
+    : routes.find((item) => item.path === activeRoute)?.label;
+  useEffect(() => {
+    document.title = pageTitle ? `${pageTitle} · Huawei MaaS LiteLLM` : "Huawei MaaS LiteLLM";
+  }, [pageTitle]);
+
+  if (loading) return <div className="boot" role="status">Loading</div>;
+  if (!session) return <Login notice={sessionMessage} initialUsername={lastUsername} onLogin={(nextSession, username) => {
+    setLastUsername(username);
+    setSessionMessage("");
+    setSession(nextSession);
+  }} />;
   if (session.requiresPasswordChange) return <ChangePassword onChanged={() => {
+    if (session.username) setLastUsername(session.username);
     setSessionMessage("Password changed. Sign in with your new password.");
     endSession();
   }} />;
   const isAdmin = session.userRole === "proxy_admin";
-  const activeRoute = activeNavRoute(route);
   return (
     <AppLayout session={session} route={activeRoute} onNavigate={navigate} onLogout={endSession} adminUiUrl={config.data?.litellmUiUrl}>
       {!capabilities.loading && callbackStatus !== "active" ? <HuaweiCallbackNotice status={callbackStatus} /> : null}
@@ -81,20 +94,25 @@ function App() {
   );
 }
 
-function Login({ onLogin, notice }: { onLogin: (session: SessionUser) => void; notice: string }) {
-  const [username, setUsername] = useState("admin");
+function Login({ onLogin, notice, initialUsername }: {
+  onLogin: (session: SessionUser, username: string) => void; notice: string; initialUsername: string;
+}) {
+  const [username, setUsername] = useState(initialUsername);
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (busy) return;
     setBusy(true);
     setError("");
     try {
-      onLogin(await api<SessionUser>("/api/login", { method: "POST", body: { username, password } }));
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "Login failed");
+      onLogin(await api<SessionUser>("/api/login", { method: "POST", body: { username, password } }), username.trim());
+    } catch (failure) {
+      setError(failure instanceof ApiError && failure.status === 401 ? "The username or password is incorrect."
+        : failure instanceof ApiError && failure.status === 429 ? "Too many sign-in attempts. Wait a moment and try again."
+        : messageFor(failure));
     } finally {
       setBusy(false);
     }
@@ -109,13 +127,12 @@ function Login({ onLogin, notice }: { onLogin: (session: SessionUser) => void; n
         </div>
         <label>
           Username
-          <input required value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" />
+          <input required name="username" value={username} onChange={(event) => setUsername(event.target.value)}
+            autoComplete="username" autoCapitalize="none" spellCheck={false} readOnly={busy} />
         </label>
-        <label>
-          Password
-          <input required value={password} onChange={(event) => setPassword(event.target.value)} type="password" autoComplete="current-password" />
-        </label>
-        {notice ? <p role="status">{notice}</p> : null}
+        <PasswordField label="Password" name="password" autoComplete="current-password" value={password}
+          onChange={(event) => setPassword(event.target.value)} readOnly={busy} />
+        {notice && !error ? <p className="notice" role="status">{notice}</p> : null}
         {error ? <div className="error" role="alert">{error}</div> : null}
         <button className="primary" disabled={busy}>{busy ? "Signing in" : "Sign in"}</button>
       </form>
@@ -128,6 +145,7 @@ function ChangePassword({ onChanged }: { onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy) return;
     const form = new FormData(event.currentTarget);
     setBusy(true);
     setError("");
@@ -142,13 +160,30 @@ function ChangePassword({ onChanged }: { onChanged: () => void }) {
   }
   return <main className="login-screen">
     <form className="login-panel" onSubmit={submit}>
-      <h1>Change password</h1>
-      <label>Current password<input required name="current_password" type="password" autoComplete="current-password" /></label>
-      <label>New password<input required name="new_password" type="password" autoComplete="new-password" /></label>
+      <div>
+        <p className="eyebrow">Huawei MaaS Gateway</p>
+        <h1>Change password</h1>
+        <p className="login-help">Set a new password to continue. You’ll sign in again after the change.</p>
+      </div>
+      <PasswordField label="Current password" name="current_password" autoComplete="current-password" readOnly={busy} />
+      <PasswordField label="New password" name="new_password" autoComplete="new-password" readOnly={busy} />
       {error && <p className="error" role="alert">{error}</p>}
-      <button className="primary" disabled={busy}>Change password</button>
+      <button className="primary" disabled={busy}>{busy ? "Changing password" : "Change password"}</button>
     </form>
   </main>;
+}
+
+function PasswordField({ label, ...props }: Pick<React.ComponentProps<"input">, "name" | "autoComplete" | "value" | "onChange" | "readOnly"> & { label: string }) {
+  const id = useId();
+  const [visible, setVisible] = useState(false);
+  return <div className="password-field">
+    <label htmlFor={id} id={`${id}-label`}>{label}</label>
+    <div className="password-control">
+      <input {...props} id={id} required type={visible ? "text" : "password"} autoCapitalize="none" spellCheck={false} />
+      <button type="button" className="text-action" aria-controls={id} aria-describedby={`${id}-label`}
+        onClick={() => setVisible(!visible)}>{visible ? "Hide" : "Show"}</button>
+    </div>
+  </div>;
 }
 
 function allowedForUser(route: RoutePath) {
@@ -162,8 +197,13 @@ function AppLayout({ session, route, onNavigate, onLogout, adminUiUrl, children 
   const [menuOpen, setMenuOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [error, setError] = useState("");
+  const menuToggle = useRef<HTMLButtonElement>(null);
+  const content = useRef<HTMLElement>(null);
   const isAdmin = session.userRole === "proxy_admin";
+  const displayName = session.username || session.userEmail || (session.userId === "default_user_id" && isAdmin ? "Admin" : session.userId);
+  const roleLabel = session.userRole.replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
   async function logout() {
+    setError("");
     setLoggingOut(true);
     try {
       await api("/api/logout", { method: "POST" });
@@ -176,32 +216,41 @@ function AppLayout({ session, route, onNavigate, onLogout, adminUiUrl, children 
 
   return (
     <div className="app">
-      <aside className={menuOpen ? "sidebar menu-open" : "sidebar"}>
+      <aside className={menuOpen ? "sidebar menu-open" : "sidebar"} onKeyDown={(event) => {
+        if (event.key !== "Escape" || !menuOpen) return;
+        setMenuOpen(false);
+        menuToggle.current?.focus();
+      }}>
         <div className="brand">
           <KeyRound size={20} />
           <span>MaaS LiteLLM</span>
-          <button type="button" className="icon menu-toggle" aria-expanded={menuOpen} aria-controls="account-menu"
-            aria-label={menuOpen ? "Close navigation" : "Open navigation"} onClick={() => setMenuOpen(!menuOpen)}><Menu size={20} /></button>
+          <button type="button" ref={menuToggle} className="icon menu-toggle" aria-expanded={menuOpen} aria-controls="account-menu"
+            aria-label={menuOpen ? "Close navigation" : "Open navigation"} onClick={() => setMenuOpen(!menuOpen)}>
+            {menuOpen ? <X size={20} /> : <Menu size={20} />}
+          </button>
         </div>
         <div id="account-menu" className="account-menu">
           <nav aria-label="Main navigation">
             {routes.filter(({ path }) => isAdmin || allowedForUser(path)).map((item) => (
               <NavLink key={item.path} active={route === item.path} icon={item.icon} label={item.label} path={item.path}
-                onNavigate={(path) => { setMenuOpen(false); onNavigate(path); }} />
+                onNavigate={(path) => {
+                  setMenuOpen(false);
+                  onNavigate(path);
+                  content.current?.focus({ preventScroll: true });
+                }} />
             ))}
           </nav>
           {isAdmin && <a className="nav litellm-external" href={adminUiUrl || liteLLMUiUrl()} target="_blank" rel="noreferrer">
             <ExternalLink size={18} /><span>LiteLLM UI</span>
           </a>}
           <div className="account">
-            <strong>{session.userEmail || session.userId}</strong>
-            <span>{session.userRole}</span>
-            <button className="ghost" onClick={logout} disabled={loggingOut}><LogOut size={16} /> Logout</button>
+            <div className="account-identity"><strong>{displayName}</strong><span>{roleLabel}</span></div>
+            <button className="ghost" onClick={logout} disabled={loggingOut}><LogOut size={16} /> {loggingOut ? "Signing out" : "Logout"}</button>
             {error && <div className="error" role="alert">{error}</div>}
           </div>
         </div>
       </aside>
-      <main className="content">{loggingOut ? <p role="status">Signing out</p> : children}</main>
+      <main ref={content} tabIndex={-1} className="content">{children}</main>
     </div>
   );
 }
@@ -218,6 +267,7 @@ function NavLink({ active, icon, label, path, onNavigate }: { active: boolean; i
       href={path}
       aria-current={active ? "page" : undefined}
       onClick={(event) => {
+        if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
         onNavigate(path);
       }}

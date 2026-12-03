@@ -10,7 +10,7 @@ import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import { hasCallbackSettings, huaweiCallbackStatus } from "./capabilities.js";
 import { loadConfig, type ServerConfig } from "./config.js";
-import { arrayFrom, filenamePart, normalizeModelInfoResponse, objectField, publicSession, sendCsv, stringField } from "./http-utils.js";
+import { arrayFrom, filenamePart, normalizeModelInfoResponse, objectField, publicSearchTool, publicSession, sendCsv, stringField } from "./http-utils.js";
 import { HttpError, LiteLLMClient } from "./litellm.js";
 import { propagateKeyMetadata, pruneAssignments, updateKey, updateWithCompensation, withMetadataLock } from "./metadata-transaction.js";
 import { readModels } from "./model-inventory.js";
@@ -103,7 +103,8 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
       password: z.string().min(1, "Password is required")
     }).parse(request.body ?? {});
     const login = await litellm.login(body.username, body.password, request.ip);
-    const session = await verifyLiteLLMToken(login.token, config.litellmMasterKey);
+    const verified = await verifyLiteLLMToken(login.token, config.litellmMasterKey);
+    const session = { ...verified, username: verified.userEmail || body.username };
     await sessions.revoke(request.cookies[sessionCookie]);
     const id = await sessions.create(session);
     reply.setCookie(sessionCookie, id, {
@@ -468,7 +469,8 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
 
   app.get("/api/search-tools", async (request, reply) => {
     const session = await requireAdmin(request, reply);
-    return litellm.request("/search_tools/list", session.litellmKey);
+    const result = await litellm.request("/search_tools/list", session.litellmKey);
+    return { search_tools: arrayFrom(result, "search_tools").map(publicSearchTool) };
   });
 
   app.get("/api/search-tools/providers", async (request, reply) => {
@@ -479,20 +481,30 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
   app.post("/api/search-tools", async (request, reply) => {
     const session = await requireAdmin(request, reply);
     const searchTool = searchToolSchema.parse(request.body || {});
-    return litellm.request("/search_tools", session.litellmKey, {
+    const result = await litellm.request<Record<string, unknown>>("/search_tools", session.litellmKey, {
       method: "POST",
       body: JSON.stringify({ search_tool: searchTool })
     });
+    return publicSearchTool(result);
   });
 
   app.put("/api/search-tools/:searchToolId", async (request, reply) => {
     const session = await requireAdmin(request, reply);
     const params = z.object({ searchToolId: z.string().min(1) }).parse(request.params);
     const searchTool = searchToolSchema.parse(request.body || {});
-    return litellm.request(`/search_tools/${encodeURIComponent(params.searchToolId)}`, session.litellmKey, {
+    // LiteLLM replaces the complete provider configuration on update.
+    if (!searchTool.litellm_params.api_key?.trim()) {
+      const stored = await pool.query<{ has_key: boolean }>(`
+        SELECT COALESCE(litellm_params->>'api_key', '') <> '' AS has_key
+        FROM "LiteLLM_SearchToolsTable" WHERE search_tool_id = $1
+      `, [params.searchToolId]);
+      if (stored.rows[0]?.has_key) throw new HttpError(400, "Enter a replacement API key to save this search tool");
+    }
+    const result = await litellm.request<Record<string, unknown>>(`/search_tools/${encodeURIComponent(params.searchToolId)}`, session.litellmKey, {
       method: "PUT",
       body: JSON.stringify({ search_tool: searchTool })
     });
+    return publicSearchTool(result);
   });
 
   app.delete("/api/search-tools/:searchToolId", async (request, reply) => {

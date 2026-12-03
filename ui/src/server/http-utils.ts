@@ -17,6 +17,7 @@ export function publicSession(session: UiSession) {
   return {
     userId: session.userId,
     userEmail: session.userEmail,
+    username: session.username,
     userRole: session.userRole,
     requiresPasswordChange: session.requiresPasswordChange
   };
@@ -35,6 +36,25 @@ export function normalizeModelInfoResponse(value: unknown): unknown {
         display_name: displayModelName(model)
       };
     })
+  };
+}
+
+export function publicSearchTool(tool: Record<string, unknown>) {
+  const params = objectField(tool, "litellm_params");
+  return {
+    search_tool_id: tool.search_tool_id,
+    search_tool_name: tool.search_tool_name,
+    litellm_params: {
+      search_provider: params.search_provider,
+      api_base: params.api_base,
+      timeout: params.timeout,
+      max_retries: params.max_retries
+    },
+    search_tool_info: { description: objectField(tool, "search_tool_info").description },
+    has_api_key: Boolean(stringField(params, "api_key")),
+    created_at: tool.created_at,
+    updated_at: tool.updated_at,
+    is_from_config: tool.is_from_config
   };
 }
 
