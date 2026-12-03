@@ -22,3 +22,17 @@ it("clones the remaining key validity and leaves the new key active", () => {
   expect(payload).not.toHaveProperty("blocked");
   expect(payload.max_budget).toBe(0);
 });
+
+it("preserves cached and off-peak pricing when editing a flat-rate catalog model", () => {
+  const rate = [{ start: 0, end: 100, tokenPriceUsdPerMillion: 1 }];
+  const pricing = { input: rate, output: rate, cachedInput: rate,
+    offPeak: { startHour: 21, endHour: 8, utcOffsetHours: 8, input: rate, output: rate, cachedInput: rate } };
+  const existing = {
+    model_name: "catalog-model",
+    litellm_params: { model: "catalog-model", custom_llm_provider: "openai" },
+    model_info: { huawei_maas: { id: "catalog-model", name: "Catalog", currency: "USD", tiered_pricing: false, pricing } }
+  };
+  const form = modelFormFromInfo(existing);
+  expect(modelPayload({ ...form, model_name: "new-alias" }, existing))
+    .toMatchObject({ model_info: { huawei_maas: { pricing } } });
+});

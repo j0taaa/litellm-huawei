@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Activity, BarChart3, DollarSign, KeyRound, Layers3, Users } from "lucide-react";
 import type { StatsSummary, StatsTimeBucket, StatsTimeframe } from "../../shared/types";
-import { useResource } from "../api";
+import { downloadCsv, messageFor, useResource } from "../api";
 import { Breakdown, EmptyState, Header, Metric, RecentLogs, ResourceError, StatsActions, StatsCharts, UsageOverTimeCharts } from "../components";
 import type { RoutePath } from "../types";
 import { currency } from "../utils";
@@ -18,18 +18,25 @@ export function StatsPage({ scope, onNavigate, onBack }: StatsProps) {
   const [zone, setZone] = useState("utc");
   const [includeNonLlm, setIncludeNonLlm] = useState(false);
   const [page, setPage] = useState(1);
+  const [exportError, setExportError] = useState("");
   const zoneLabel = zone === "utc8" ? "UTC+8" : "UTC";
   const query = new URLSearchParams({ timeframe, bucket, zone, includeNonLlm: String(includeNonLlm), page: String(page) });
   const path = "/api/stats" + (scope ? `/${scope.type}s/${encodeURIComponent(scope.id)}` : "");
   const { data, loading, error, reload } = useResource<StatsSummary>(`${path}?${query}`);
+  const exportHref = `${path}/export.csv?${query}`;
+  function exportStats() {
+    setExportError("");
+    void downloadCsv(exportHref).catch((error) => setExportError(messageFor(error)));
+  }
   const title = scope?.type === "key" ? "Key stats" : scope?.type === "team" ? "Team stats" : "Stats";
   return <section>
     <Header icon={scope?.type === "key" ? <KeyRound size={22} /> : scope?.type === "team" ? <Users size={22} /> : <BarChart3 size={22} />}
       title={title} tone={scope?.type === "key" ? "amber" : scope?.type === "team" ? "violet" : "green"}
       action={<div className="header-actions">
         {onBack && <button className="secondary" onClick={onBack}>Back to stats</button>}
-        <StatsActions exportHref={`${path}/export.csv?${query}`} onRefresh={reload} />
+        <StatsActions exportHref={exportHref} onExport={exportStats} onRefresh={reload} />
       </div>} />
+    {exportError && <p role="alert">{exportError}</p>}
     {scope && <div className="detail-heading">
       <span className="muted">{scope.type === "team" ? "Team" : "API key"}</span><code>{scope.id}</code>
     </div>}

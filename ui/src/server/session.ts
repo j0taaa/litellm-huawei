@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
 import { jwtVerify } from "jose";
 import type { Pool } from "pg";
 import type { SessionUser } from "../shared/types.js";
@@ -13,7 +13,36 @@ export function hashKey(value: string): string {
 }
 
 export class SessionStore {
-  constructor(private readonly pool: Pool) {}
+  private readonly encryptionKey: Buffer;
+  private readonly format: string;
+
+  constructor(private readonly pool: Pool, secret: string) {
+    this.encryptionKey = Buffer.from(hkdfSync("sha256", secret, "", "maas-ui/session-bearer/v1", 32));
+    const keyId = createHash("sha256").update(this.encryptionKey).digest("hex").slice(0, 16);
+    this.format = `v1.${keyId}.`;
+  }
+
+  private encrypt(bearer: string, sessionHash: string) {
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.encryptionKey, nonce);
+    cipher.setAAD(Buffer.from(sessionHash));
+    const ciphertext = Buffer.concat([cipher.update(bearer, "utf8"), cipher.final()]);
+    return this.format + Buffer.concat([nonce, cipher.getAuthTag(), ciphertext]).toString("base64url");
+  }
+
+  private decrypt(value: string, sessionHash: string) {
+    if (!value.startsWith(this.format)) return undefined;
+    const encrypted = Buffer.from(value.slice(this.format.length), "base64url");
+    if (encrypted.length <= 28) return undefined;
+    try {
+      const cipher = createDecipheriv("aes-256-gcm", this.encryptionKey, encrypted.subarray(0, 12));
+      cipher.setAAD(Buffer.from(sessionHash));
+      cipher.setAuthTag(encrypted.subarray(12, 28));
+      return Buffer.concat([cipher.update(encrypted.subarray(28)), cipher.final()]).toString("utf8");
+    } catch {
+      return undefined;
+    }
+  }
 
   async ready() {
     await this.pool.query(`
@@ -27,22 +56,29 @@ export class SessionStore {
       );
       CREATE INDEX IF NOT EXISTS maas_ui_sessions_expiry ON maas_ui_sessions (expires_at)
     `);
+    // Erase legacy plaintext rows. A rotated key cannot decrypt rows from an older key ID.
+    await this.pool.query(
+      "DELETE FROM maas_ui_sessions WHERE upstream_key !~ $1",
+      ["^v[0-9]+[.][a-f0-9]{16}[.][A-Za-z0-9_-]+$"]
+    );
   }
 
   async create(session: UiSession) {
     const id = randomBytes(32).toString("base64url");
+    const sessionHash = hashKey(id);
     await this.pool.query("DELETE FROM maas_ui_sessions WHERE expires_at <= now()");
     await this.pool.query(`
       INSERT INTO maas_ui_sessions
         (id_hash, token_hash, upstream_key, user_id, requires_password_change, expires_at)
       VALUES ($1, $2, $3, $4, $5, $6)
-    `, [hashKey(id), hashKey(session.litellmKey), session.litellmKey,
+    `, [sessionHash, hashKey(session.litellmKey), this.encrypt(session.litellmKey, sessionHash),
       session.userId, session.requiresPasswordChange, session.expiresAt]);
     return id;
   }
 
   async get(id: string | undefined) {
     if (!id || !/^[A-Za-z0-9_-]{43}$/.test(id)) return undefined;
+    const sessionHash = hashKey(id);
     const result = await this.pool.query<UiSession>(`
       SELECT s.user_id AS "userId", u.user_email AS "userEmail", u.user_role AS "userRole",
              s.upstream_key AS "litellmKey", s.expires_at AS "expiresAt",
@@ -52,8 +88,11 @@ export class SessionStore {
       JOIN "LiteLLM_UserTable" u ON u.user_id = s.user_id
       WHERE s.id_hash = $1 AND s.expires_at > now() AND k.blocked IS DISTINCT FROM true
         AND (k.expires IS NULL OR k.expires > now() AT TIME ZONE 'UTC')
-    `, [hashKey(id)]);
-    return result.rows[0];
+    `, [sessionHash]);
+    const session = result.rows[0];
+    if (!session) return undefined;
+    const litellmKey = this.decrypt(session.litellmKey, sessionHash);
+    return litellmKey ? { ...session, litellmKey } : undefined;
   }
 
   async revoke(id: string | undefined) {

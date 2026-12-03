@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from huawei_litellm.catalog import validate_catalog
 from huawei_litellm.config import dump_json_yaml, model_entries, render_litellm_config
 from tests.fixtures import CATALOG
@@ -81,3 +83,17 @@ def test_model_capabilities_follow_catalog_and_default_to_false():
         assert info["supports_function_calling"] is expected
         assert info["supports_vision"] is expected
         assert info["huawei_maas"]["supports_vision"] is expected
+
+
+@pytest.mark.parametrize("additional", [
+    {"cachedInput": []},
+    {"offPeak": {"startHour": 21}},
+    {"cachedInput": [{"start": 1, "end": 5, "tokenPriceUsdPerMillion": 1}]},
+    {"cachedInput": [{"start": 0, "end": 5, "tokenPriceUsdPerMillion": True}]},
+])
+def test_catalog_rejects_invalid_optional_pricing(additional):
+    from huawei_litellm.catalog import validate_pricing
+
+    rates = [{"start": 0, "end": 100, "tokenPriceUsdPerMillion": 1}]
+    with pytest.raises(ValueError):
+        validate_pricing({"input": rates, "output": rates, **additional}, "test-model")

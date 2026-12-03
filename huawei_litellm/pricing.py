@@ -57,7 +57,10 @@ def model_cost_usd(
     pricing = model["pricing"]
     off_peak = pricing.get("offPeak")
     if off_peak:
-        local_time = (at or datetime.now(timezone.utc)).astimezone(
+        instant = at or datetime.now(timezone.utc)
+        if instant.tzinfo is None:
+            instant = instant.replace(tzinfo=timezone.utc)
+        local_time = instant.astimezone(
             timezone(timedelta(hours=off_peak["utcOffsetHours"]))
         )
         start = off_peak["startHour"]

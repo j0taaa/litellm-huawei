@@ -64,6 +64,7 @@ def test_transport_authenticates_helper_header_and_uses_native_identity(monkeypa
             {"messages": [{"role": "user", "content": "private fixture"}]}, "chat",
         )
 
+    monkeypatch.setenv("LITELLM_SALT_KEY", "transport-test-salt")
     transport = HuaweiProxyTransport(app)
     headers = [(b"authorization", b"Bearer sk-fixture")]
 
@@ -224,3 +225,50 @@ def test_policy_covers_structured_responses_and_batch_prompts(monkeypatch, data)
     with pytest.raises(HTTPException) as exc:
         run(logger.async_pre_call_hook({"metadata": policy("private fixture")}, None, data, "responses"))
     assert exc.value.status_code == 403
+
+
+def test_helpers_see_redacted_text_before_append_rules(monkeypatch):
+    logger = logger_with_team(monkeypatch, None)
+    metadata = {"huawei_prompt_policies": {"policies": [{"rules": [
+        {"id": "redact", "name": "Redact", "pattern": "private", "action": "redact", "replacement": "public"},
+        {"id": "append", "name": "Append", "pattern": "public", "action": "append", "append_text": "Final instruction"},
+    ]}]}}
+    data = {"input": "private", "litellm_metadata": {}, "metadata": {"upstream": "kept"}}
+
+    async def inspect(request, *_):
+        assert request["input"] == "public"
+        return request
+
+    monkeypatch.setattr(logger, "_augment_request", inspect)
+    result = run(logger.async_pre_call_hook({"metadata": metadata}, None, data, "aresponses"))
+    assert result["input"].endswith("Final instruction")
+    assert result["metadata"] == {"upstream": "kept"}
+    assert [match["action"] for match in result["litellm_metadata"]["huawei_prompt_policy_matches"]] == ["redact", "append"]
+
+
+def test_reserved_metadata_is_removed_recursively_without_losing_other_fields():
+    from custom_callbacks import _strip_reserved_metadata
+
+    value = {"metadata": {"spend_logs_metadata": {"outer": [{"HuAwEi_private": 1, "ordinary": 2}]}},
+             "proxy_server_request": {"body": {"litellm_metadata": {"nested": {"huawei_private": 3}}}}}
+    _strip_reserved_metadata(value)
+    assert value["metadata"] == {"spend_logs_metadata": {"outer": [{"ordinary": 2}]}}
+    assert value["proxy_server_request"]["body"]["litellm_metadata"] == {"nested": {}}
+
+
+def test_proxy_requires_explicit_worker_secret(monkeypatch):
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="LITELLM_SALT_KEY is required"):
+        HuaweiProxyTransport(None)
+
+
+def test_worker_keys_are_reproducible_and_domain_separated(monkeypatch):
+    import subprocess
+    import sys
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "synthetic-worker-test-value")
+    command = [sys.executable, "-c", "from huawei_proxy_transport import proxy_secret; "
+               "import sys; sys.stdout.buffer.write(proxy_secret(sys.argv[1]))"]
+    helper = subprocess.check_output([*command, "local-helper"])
+    assert helper == subprocess.check_output([*command, "local-helper"])
+    assert helper != subprocess.check_output([*command, "token-reservation"])

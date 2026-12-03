@@ -8,7 +8,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from huawei_proxy_transport import open_helper_request
+from huawei_proxy_transport import open_helper_request, proxy_metadata
 
 
 @dataclass(frozen=True)
@@ -306,9 +306,8 @@ def _user_text_targets(data: dict[str, Any]) -> list[_TextTarget]:
 
 
 def _set_metadata(data: dict[str, Any], patch: dict[str, Any]) -> None:
-    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    metadata = proxy_metadata(data)
     metadata["huawei_web_search"] = patch
-    data["metadata"] = metadata
 
 
 def _internal_base_url() -> str:

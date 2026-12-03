@@ -25,3 +25,11 @@ describe("loadConfig", () => {
     expect(config.bodyLimitBytes).toBe(25 * 1024 * 1024);
   });
 });
+
+test("defaults to no trusted proxies with secure cookies enabled", () => {
+  expect(loadConfig({ ...baseEnv, UI_SECURE_COOKIES: "true" }).trustProxy).toEqual([]);
+  expect(loadConfig({ ...baseEnv, UI_TRUST_PROXY: "192.0.2.0/24, 198.51.100.10/32",
+    UI_PUBLIC_ORIGIN: "https://ui.example.test/", LITELLM_UI_URL: "https://proxy.example.test/ui/" }))
+    .toMatchObject({ trustProxy: ["192.0.2.0/24", "198.51.100.10/32"],
+      publicOrigin: "https://ui.example.test", litellmUiUrl: "https://proxy.example.test/ui/" });
+});

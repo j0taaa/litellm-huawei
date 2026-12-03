@@ -26,3 +26,11 @@ describe("prompt policy regex validation", () => {
     expect(ruleSchema.safeParse({ ...validRule, flags: ["ignore_case"] }).success).toBe(true);
   });
 });
+
+it.each(["\\w+\\w+\\d", "[a-z]+[a-z]+[0-9]", "a+aa+", "[]", "[^]"])("rejects an incompatible pattern %s", (pattern) => {
+  expect(ruleSchema.safeParse({ name: "Unsafe", pattern, action: "block" }).success).toBe(false);
+});
+
+it.each(["\\9", "foo\\"])("accepts replacement %s as literal text", (replacement) => {
+  expect(ruleSchema.safeParse({ name: "Literal", pattern: "secret", action: "redact", replacement }).success).toBe(true);
+});

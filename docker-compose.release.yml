@@ -29,6 +29,8 @@ services:
       - python
       - -m
       - huawei_litellm.sync
+      - --generated-owner
+      - "1000"
       - --config-out
       - generated/config.yaml
       - --catalog-out
@@ -111,6 +113,9 @@ services:
       UI_DATABASE_URL: postgresql://${POSTGRES_USER:-litellm}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-litellm}
       UI_SESSION_SECRET: ${UI_SESSION_SECRET:?set UI_SESSION_SECRET in .env}
       UI_SECURE_COOKIES: ${UI_SECURE_COOKIES:-false}
+      UI_TRUST_PROXY: ${UI_TRUST_PROXY:-}
+      UI_PUBLIC_ORIGIN: ${UI_PUBLIC_ORIGIN:-}
+      LITELLM_UI_URL: ${LITELLM_UI_URL:-}
       CATALOG_URL: ${CATALOG_URL:-https://catalog.hwctools.site/models}
       HUAWEI_GENERATED_DIR: /app/generated
       HUAWEI_MAAS_API_KEY: ${HUAWEI_MAAS_API_KEY:?set HUAWEI_MAAS_API_KEY in .env}

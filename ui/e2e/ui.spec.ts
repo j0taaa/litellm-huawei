@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
 
 function expectedLiteLLMUiUrl(pageUrl: string): string {
   const url = new URL(pageUrl);
@@ -10,16 +11,16 @@ async function openMenu(page: Page) {
   if (await menu.isVisible()) await menu.click();
 }
 
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page, context }) => {
+  const storageState = process.env.UI_PLAYWRIGHT_STORAGE_STATE;
+  if (!storageState) throw new Error("Playwright authentication state was not initialized");
+  const { cookies } = JSON.parse(await readFile(storageState, "utf8"));
+  await context.addCookies(cookies);
   page.on("dialog", (dialog) => dialog.accept());
 });
 
-test("login and navigate main MaaS UI pages", async ({ page }) => {
+test("navigate main MaaS UI pages", async ({ page }) => {
   await page.goto("/stats");
-  await expect(page.getByRole("heading", { name: "LiteLLM Access" })).toBeVisible();
-  await page.getByLabel("Username").fill("admin");
-  await page.getByLabel("Password").fill(process.env.UI_TEST_PASSWORD ?? "sk-huawei-maas-local");
-  await page.getByRole("button", { name: "Sign in" }).click();
 
   await expect(page.getByRole("heading", { name: "Stats" })).toBeVisible();
   await expect(page).toHaveURL(/\/stats$/);
@@ -594,17 +595,6 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
   await expect(page.getByPlaceholder("Send a test prompt")).toHaveValue("Draft prompt");
 });
 
-test("direct route keeps destination after login", async ({ page }) => {
-  await page.goto("/keys");
-  await expect(page.getByRole("heading", { name: "LiteLLM Access" })).toBeVisible();
-  await expect(page).toHaveURL(/\/keys$/);
-  await page.getByLabel("Username").fill("admin");
-  await page.getByLabel("Password").fill(process.env.UI_TEST_PASSWORD ?? "sk-huawei-maas-local");
-  await page.getByRole("button", { name: "Sign in" }).click();
-
-  await expect(page.getByRole("heading", { name: "Keys" })).toBeVisible();
-  await expect(page).toHaveURL(/\/keys$/);
-});
 
 test("manages LiteLLM search tools", async ({ page }) => {
   let searchTools = [{
@@ -671,9 +661,6 @@ test("manages LiteLLM search tools", async ({ page }) => {
   });
 
   await page.goto("/search-tools");
-  await page.getByLabel("Username").fill("admin");
-  await page.getByLabel("Password").fill(process.env.UI_TEST_PASSWORD ?? "sk-huawei-maas-local");
-  await page.getByRole("button", { name: "Sign in" }).click();
 
   await expect(page.getByRole("heading", { name: "Search Tools" })).toBeVisible();
   await expect(page).toHaveURL(/\/search-tools$/);
@@ -747,6 +734,10 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
     recent
   };
   await page.route("**/api/stats**", async (route) => {
+    if (new URL(route.request().url()).pathname.endsWith("/export.csv")) {
+      await route.fulfill({ status: 422, json: { error: "CSV exports are limited to 50,000 requests." } });
+      return;
+    }
     const pageNumber = Number(new URL(route.request().url()).searchParams.get("page") || 1);
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
       ...summary, recent: recent.slice((pageNumber - 1) * 10, pageNumber * 10)
@@ -754,9 +745,6 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   });
 
   await page.goto("/stats");
-  await page.getByLabel("Username").fill("admin");
-  await page.getByLabel("Password").fill(process.env.UI_TEST_PASSWORD ?? "sk-huawei-maas-local");
-  await page.getByRole("button", { name: "Sign in" }).click();
 
   await expect(page.getByRole("heading", { name: "Stats" })).toBeVisible();
   await expect(page.getByLabel("Timeframe")).toHaveValue("7d");
@@ -772,6 +760,8 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   await expect(page.getByRole("img", { name: "Spend by key" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Requests by model" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/export\.csv\?[^"]*timeframe=/);
+  await page.getByRole("link", { name: "Download CSV" }).click();
+  await expect(page.getByRole("alert")).toContainText("50,000 requests");
   await page.getByLabel("Timeframe").selectOption("30d");
   await expect(page.getByLabel("Group by")).toHaveValue("day");
   await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/export\.csv\?[^"]*timeframe=/);
@@ -845,10 +835,6 @@ test("test page persists selected model and clears chat history", async ({ page 
   });
 
   await page.goto("/test");
-  await expect(page.getByRole("heading", { name: "LiteLLM Access" })).toBeVisible();
-  await page.getByLabel("Username").fill("admin");
-  await page.getByLabel("Password").fill(process.env.UI_TEST_PASSWORD ?? "sk-huawei-maas-local");
-  await page.getByRole("button", { name: "Sign in" }).click();
 
   await expect(page.getByRole("heading", { name: "Test" })).toBeVisible();
   await expect(page.getByLabel("API key", { exact: true })).toHaveValue("hash-multi-model");
@@ -878,4 +864,17 @@ test("test page persists selected model and clears chat history", async ({ page 
   await expect(page.getByLabel("Model")).toHaveValue("glm-test");
   await expect(page.getByText("No test messages yet")).toBeVisible();
   await expect(page.getByText("Persistent test response")).toHaveCount(0);
+});
+
+test("direct route keeps destination after login", async ({ page, context }) => {
+  await context.clearCookies();
+  await page.goto("/keys");
+  await expect(page.getByRole("heading", { name: "LiteLLM Access" })).toBeVisible();
+  await expect(page).toHaveURL(/\/keys$/);
+  await page.getByLabel("Username").fill("admin");
+  await page.getByLabel("Password").fill(process.env.UI_TEST_PASSWORD ?? "sk-huawei-maas-local");
+  await page.getByRole("button", { name: "Sign in" }).click();
+
+  await expect(page.getByRole("heading", { name: "Keys" })).toBeVisible();
+  await expect(page).toHaveURL(/\/keys$/);
 });

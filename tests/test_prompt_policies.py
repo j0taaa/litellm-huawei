@@ -74,3 +74,20 @@ def test_team_rules_are_parsed_before_key_rules():
 def test_invalid_regex_raises_config_error():
     with pytest.raises(ValueError):
         prompt_policy_rules_from_metadata(metadata({"id": "bad", "pattern": "(", "action": "redact"}))
+
+
+@pytest.mark.parametrize("replacement", [r"\9", "foo\\"])
+def test_replacements_are_literal_and_responses_metadata_stays_private(replacement):
+    data = {"input": "secret", "metadata": {"external": "tag"}, "litellm_metadata": {}}
+    apply_prompt_policies(data, metadata({
+        "id": "literal", "pattern": "secret", "action": "redact", "replacement": replacement,
+    }))
+    assert data["input"] == replacement
+    assert data["metadata"] == {"external": "tag"}
+    assert "huawei_prompt_policy_matches" in data["litellm_metadata"]
+
+
+@pytest.mark.parametrize("pattern", [r"\w+\w+\d", r"[a-z]+[a-z]+[0-9]", "a+aa+"])
+def test_adjacent_and_overlapping_unbounded_repeats_are_rejected(pattern):
+    with pytest.raises(ValueError, match="Separate unbounded"):
+        prompt_policy_rules_from_metadata(metadata({"id": "unsafe", "pattern": pattern, "action": "block"}))

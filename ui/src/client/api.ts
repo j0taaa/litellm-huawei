@@ -42,17 +42,30 @@ export async function api<T>(path: string, options: { method?: string; body?: un
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     signal: options.signal
   });
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    const authRequest = ["/api/login", "/api/session", "/api/test/chat", "/api/password/change"].includes(path);
-    if (path !== "/api/session" && (body.code === "session_expired" || response.status === 401 && !authRequest)) {
-      window.dispatchEvent(new Event("maas-session-expired"));
-    }
-    if (body.code === "password_change_required") window.dispatchEvent(new Event("maas-password-change"));
-    throw new ApiError(response.status, body.message || body.error || `Request failed (${response.status})`);
-  }
+  await checkResponse(path, response);
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
+}
+
+export async function downloadCsv(path: string) {
+  const response = await fetch(path);
+  await checkResponse(path, response);
+  const file = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = file;
+  link.download = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1] || "stats.csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(file), 1000);
+}
+
+async function checkResponse(path: string, response: Response) {
+  if (response.ok) return;
+  const body = await response.json().catch(() => ({}));
+  if (path !== "/api/session" && body.code === "session_expired") {
+    window.dispatchEvent(new Event("maas-session-expired"));
+  }
+  if (body.code === "password_change_required") window.dispatchEvent(new Event("maas-password-change"));
+  throw new ApiError(response.status, body.message || body.error || `Request failed (${response.status})`);
 }
 
 export function messageFor(error: unknown) {

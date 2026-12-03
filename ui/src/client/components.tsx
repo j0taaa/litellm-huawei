@@ -84,10 +84,15 @@ export function Header({ icon, title, tone = "green", action }: { icon: React.Re
   return <div className="header"><div className={`page-title ${tone}`}><span className="page-icon">{icon}</span><h1>{title}</h1></div>{action}</div>;
 }
 
-export function StatsActions({ exportHref, onRefresh }: { exportHref: string; onRefresh: () => void }) {
+export function StatsActions({ exportHref, onExport, onRefresh }: {
+  exportHref: string; onExport: () => void; onRefresh: () => void;
+}) {
   return (
     <>
-      <a className="secondary" href={exportHref} download><Download size={16} /> Download CSV</a>
+      <a className="secondary" href={exportHref} download onClick={(event) => {
+        event.preventDefault();
+        onExport();
+      }}><Download size={16} /> Download CSV</a>
       <button className="secondary" onClick={onRefresh}><RefreshCcw size={16} /> Refresh</button>
     </>
   );

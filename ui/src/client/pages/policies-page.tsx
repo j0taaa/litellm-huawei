@@ -9,8 +9,9 @@ import { toggleValue } from "../utils";
 
 export function PoliciesPage() {
   const [mutationError, setMutationError] = useState("");
+  const [removedOnSave, setRemovedOnSave] = useState(0);
   const [deleting, setDeleting] = useState(false);
-  const { data, loading, error: loadError, reload } = useResource<{ policies: PromptPolicy[] }>("/api/prompt-policies");
+  const { data, loading, error: loadError, reload } = useResource<{ policies: PromptPolicy[]; removedAssignments?: number }>("/api/prompt-policies");
   const teamsResource = useResource<TeamRow[] | { teams?: TeamRow[]; data?: TeamRow[] }>("/api/teams");
   const [modalOpen, setModalOpen] = useState(false);
   const [editingPolicy, setEditingPolicy] = useState<PromptPolicy | null>(null);
@@ -68,11 +69,10 @@ export function PoliciesPage() {
           ...form.keyAssignments.map((target_id) => ({ target_type: "key", target_id }))
         ]
       };
-      if (editingPolicy) {
-        await api(`/api/prompt-policies/${encodeURIComponent(editingPolicy.id)}`, { method: "PATCH", body });
-      } else {
-        await api("/api/prompt-policies", { method: "POST", body });
-      }
+      const result = editingPolicy
+        ? await api<{ removedAssignments?: number }>(`/api/prompt-policies/${encodeURIComponent(editingPolicy.id)}`, { method: "PATCH", body })
+        : await api<{ removedAssignments?: number }>("/api/prompt-policies", { method: "POST", body });
+      setRemovedOnSave(result?.removedAssignments ?? 0);
       closePolicyModal();
       reload();
     } catch (failure) {
@@ -162,6 +162,8 @@ export function PoliciesPage() {
           </form>
         </Modal>
       ) : null}
+      {removedOnSave + (data?.removedAssignments ?? 0) > 0 &&
+        <p role="status">Removed {removedOnSave + (data?.removedAssignments ?? 0)} assignments to deleted keys or teams.</p>}
       {loadError ? <ResourceError error={loadError} retry={reload} /> : loading ? <EmptyState text="Loading policies" /> : (
         <table>
           <thead><tr><th>Name</th><th>Status</th><th>Rules</th><th>Keys</th><th>Teams</th><th>Description</th><th></th></tr></thead>

@@ -10,6 +10,8 @@ from urllib.parse import quote
 from pathlib import Path
 from typing import Any
 
+from huawei_litellm.catalog import validate_pricing
+
 
 def request_json(
     base_url: str,
@@ -82,13 +84,24 @@ def _can_adopt(existing: dict[str, Any], desired: dict[str, Any]) -> bool:
     )
 
 
+CATALOG_PRICES = {"input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost"}
+CATALOG_PARAMS = CATALOG_PRICES | {"model", "api_base"}
+CATALOG_MODEL_INFO = CATALOG_PRICES | {
+    "key", "max_tokens", "max_input_tokens", "max_output_tokens", "supports_system_messages",
+    "supports_function_calling", "supports_vision", "huawei_maas", "huawei_catalog_managed",
+}
+
+
 def seed_models(base_url: str, master_key: str, seed_path: Path) -> None:
     models = json.loads(seed_path.read_text(encoding="utf-8"))
     if not isinstance(models, list) or not models:
         raise ValueError("model seed must contain at least one model")
     desired = {}
     for source in models:
-        model = resolve_env_refs_for_litellm(source)
+        model = source
+        huawei = model["model_info"].get("huawei_maas", {})
+        if "pricing" in huawei:
+            validate_pricing(huawei["pricing"], model["model_name"])
         model_id = "huawei-maas-" + model["model_name"].replace(".", "-")
         if model_id in desired:
             raise ValueError(f"duplicate deployment ID: {model_id}")
@@ -106,13 +119,18 @@ def seed_models(base_url: str, master_key: str, seed_path: Path) -> None:
         if old and old["model_info"].get("huawei_catalog_managed") is not True and not _can_adopt(old, model):
             raise ValueError(f"a custom deployment uses catalog ID {model_id}")
 
+    new_models = {
+        model_id: resolve_env_refs_for_litellm(model)
+        for model_id, model in desired.items() if model_id not in existing
+    }
     for model_id, model in desired.items():
         if model_id in existing:
-            del model["model_info"]["id"]
+            model_info = {key: value for key, value in model["model_info"].items() if key in CATALOG_MODEL_INFO}
+            params = {key: value for key, value in model["litellm_params"].items() if key in CATALOG_PARAMS}
             path = "/model/" + quote(model_id, safe="") + "/update"
-            request_json(base_url, path, master_key, method="PATCH", payload=model)
+            request_json(base_url, path, master_key, method="PATCH", payload={"model_info": model_info, "litellm_params": params})
         else:
-            request_json(base_url, "/model/new", master_key, method="POST", payload=model)
+            request_json(base_url, "/model/new", master_key, method="POST", payload=new_models[model_id])
         print(f"seeded Huawei MaaS model {model['model_name']}", flush=True)
 
     for model_id, model in existing.items():

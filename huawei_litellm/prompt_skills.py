@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from huawei_proxy_transport import proxy_metadata
+
 
 @dataclass(frozen=True)
 class PromptSkill:
@@ -32,11 +34,10 @@ def apply_prompt_skills(data: dict[str, Any], metadata: dict[str, Any] | None) -
         elif isinstance(data.get("input"), str):
             data["input"] = f"{data['input']}\n\n{instruction}"
 
-    request_metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    request_metadata = proxy_metadata(data)
     request_metadata["huawei_prompt_skills_applied"] = [
         {"id": skill.id, "name": skill.name, "source": skill.source} for skill in skills
     ]
-    data["metadata"] = request_metadata
     return data
 
 

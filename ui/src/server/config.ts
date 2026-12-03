@@ -8,6 +8,7 @@ export type ServerConfig = {
   publicOrigin?: string;
   litellmUiUrl: string;
   secureCookies: boolean;
+  sessionSecret: string;
   nodeEnv: string;
   catalogUrl: string;
   generatedDir: string;
@@ -18,15 +19,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     throw new Error("LITELLM_MASTER_KEY is required");
   }
 
+  if (!env.UI_SESSION_SECRET) throw new Error("UI_SESSION_SECRET is required");
+
   return {
     port: Number(env.UI_PORT || env.PORT || 3001),
     bodyLimitBytes: megabytesToBytes(env.UI_BODY_LIMIT_MB, 25),
     litellmBaseUrl: (env.LITELLM_BASE_URL || "http://litellm:4000").replace(/\/$/, ""),
     litellmMasterKey: env.LITELLM_MASTER_KEY,
     databaseUrl: env.UI_DATABASE_URL || env.DATABASE_URL || "",
-    trustProxy: (env.UI_TRUST_PROXY || (env.UI_SECURE_COOKIES === "true" ? "192.0.2.0/24" : "")).split(",").map((part) => part.trim()).filter(Boolean),
+    trustProxy: (env.UI_TRUST_PROXY || "").split(",").map((part) => part.trim()).filter(Boolean),
     publicOrigin: env.UI_PUBLIC_ORIGIN ? new URL(env.UI_PUBLIC_ORIGIN).origin : undefined,
     litellmUiUrl: env.LITELLM_UI_URL || env.VITE_LITELLM_UI_URL || "",
+    sessionSecret: env.UI_SESSION_SECRET,
     secureCookies: env.UI_SECURE_COOKIES === "true",
     nodeEnv: env.NODE_ENV || "development",
     catalogUrl: env.CATALOG_URL || "https://catalog.hwctools.site/models",

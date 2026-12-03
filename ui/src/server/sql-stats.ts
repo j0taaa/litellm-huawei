@@ -3,7 +3,8 @@ import { z } from "zod";
 import type { StatsBreakdownRow, StatsSummary, StatsTimeSeriesRow } from "../shared/types.js";
 import { HttpError } from "./litellm.js";
 import type { UiSession } from "./session.js";
-import { spendLogsToCsv } from "./stats.js";
+import { Readable } from "node:stream";
+import { spendCsvHeader, spendCsvRow } from "./stats.js";
 
 const querySchema = z.object({
   timeframe: z.enum(["24h", "7d", "30d", "90d", "all"]).default("7d"),
@@ -33,19 +34,13 @@ const inferenceCalls = [
 export class SqlStats {
   constructor(private readonly pool: Pool) {}
 
-  async read(rawQuery: unknown, session: UiSession, route: { key?: string; team?: string }, csv: true): Promise<string>;
+  async read(rawQuery: unknown, session: UiSession, route: { key?: string; team?: string }, csv: true): Promise<Readable>;
   async read(rawQuery: unknown, session: UiSession, route: { key?: string; team?: string }, csv?: false): Promise<StatsSummary>;
-  async read(rawQuery: unknown, session: UiSession, route: { key?: string; team?: string }, csv = false): Promise<string | StatsSummary> {
+  async read(rawQuery: unknown, session: UiSession, route: { key?: string; team?: string }, csv = false): Promise<Readable | StatsSummary> {
     const options = querySchema.parse({ ...(rawQuery as object), ...route });
     const { timeframe, zone, key, team, model, page } = options;
     const bucket = options.bucket ?? ({ "24h": "hour", "7d": "day", "30d": "day", "90d": "week", all: "month" } as const)[timeframe];
     const userId = session.userRole === "proxy_admin" ? null : session.userId;
-    if (userId && route.key) {
-      const owned = await this.pool.query(
-        'SELECT 1 FROM "LiteLLM_VerificationToken" WHERE token = $1 AND user_id = $2', [key, userId]
-      );
-      if (!owned.rowCount) throw new HttpError(403, "You do not have access to this key");
-    }
     const values: unknown[] = [];
     const parameter = (value: unknown) => { values.push(value); return `$${values.length}`; };
     const parentKey = `COALESCE(NULLIF(l.metadata #>> '{spend_logs_metadata,huawei_parent_key_id}', ''),
@@ -56,7 +51,7 @@ export class SqlStats {
     if (options.includeNonLlm !== "true") {
       clauses.push(`(l.call_type = ANY(${parameter(inferenceCalls)}::text[]) OR l.call_type ~ ':(streamGenerateContent|generateContent)$')`);
     }
-    if (userId) clauses.push(`k.user_id = ${parameter(userId)}`);
+    if (userId) clauses.push(`l."user" = ${parameter(userId)}`);
     if (key) clauses.push(`${parentKey} = ${parameter(key)}`);
     if (team) clauses.push(`COALESCE(NULLIF(l.team_id, ''), 'none') = ${parameter(team)}`);
     if (model) clauses.push(`${modelName} = ${parameter(model)}`);
@@ -68,17 +63,23 @@ export class SqlStats {
       WHERE ${clauses.join(" AND ")}
     `;
     const offset = (page - 1) * pageSize;
-    const recent = `
+    const ordered = `
       SELECT to_char(l."startTime", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "startTime",
              ${modelName} AS model, COALESCE(NULLIF(k.key_alias,''), NULLIF(l.metadata->>'key_alias',''), 'Unlabelled key') AS api_key,
              COALESCE(t.team_alias, l.team_id, 'none') AS team_id, l.spend, l.prompt_tokens, l.completion_tokens,
              l.total_tokens, l.end_user, l.request_id, l.call_type
-      ${from} ORDER BY l."startTime" DESC, l.request_id DESC LIMIT ${pageSize} OFFSET ${offset}
+      ${from} ORDER BY l."startTime" DESC, l.request_id DESC
     `;
-    if (csv) {
-      const logs = await this.pool.query(recent, values);
-      return spendLogsToCsv(logs.rows);
+    if (userId && route.key) {
+      const access = await this.pool.query(
+        `SELECT 1 FROM "LiteLLM_SpendLogs" l WHERE l."user" = $1 AND ${parentKey} = $2
+         UNION ALL SELECT 1 FROM "LiteLLM_VerificationToken" WHERE user_id = $1 AND token = $2 LIMIT 1`,
+        [userId, key]
+      );
+      if (!access.rowCount) throw new HttpError(403, "You do not have access to this key");
     }
+    const recent = `${ordered} LIMIT ${pageSize} OFFSET ${offset}`;
+    if (csv) return this.exportCsv(ordered, values);
 
     const shift = zone === "utc8" ? 8 : 0;
     const grouped = await this.pool.query<{
@@ -134,5 +135,37 @@ export class SqlStats {
       range: { timeframe, bucket, start: total.start, end: total.end },
       recentTotal: total.requests, recent: total.recent
     };
+  }
+
+  private async exportCsv(query: string, values: unknown[]): Promise<Readable> {
+    const limit = 50_000;
+    const client = await this.pool.connect();
+    const release = async () => {
+      try { await client.query("ROLLBACK"); } finally { client.release(); }
+    };
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const count = await client.query<{ count: number }>(
+        `SELECT count(*)::int AS count FROM (${query} LIMIT ${limit + 1}) AS bounded`, values
+      );
+      if (count.rows[0].count > limit) {
+        throw new HttpError(422, "CSV exports are limited to 50,000 requests. Select a shorter timeframe or filter by model, key or team.");
+      }
+      await client.query(`DECLARE spend_export NO SCROLL CURSOR FOR ${query} LIMIT ${limit}`, values);
+    } catch (error) {
+      await release();
+      throw error;
+    }
+    async function* rows() {
+      yield spendCsvHeader;
+      for (;;) {
+        const page = await client.query("FETCH FORWARD 500 FROM spend_export");
+        for (const row of page.rows) yield spendCsvRow(row);
+        if (page.rows.length < 500) return;
+      }
+    }
+    const stream = Readable.from(rows());
+    stream.once("close", () => { void release().catch(() => {}); });
+    return stream;
   }
 }

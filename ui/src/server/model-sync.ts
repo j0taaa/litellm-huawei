@@ -17,6 +17,15 @@ type CatalogModel = {
   pricing: {
     input: PriceRange[];
     output: PriceRange[];
+    cachedInput?: PriceRange[];
+    offPeak?: {
+      input: PriceRange[];
+      output: PriceRange[];
+      cachedInput: PriceRange[];
+      startHour: number;
+      endHour: number;
+      utcOffsetHours: number;
+    };
   };
   limits: {
     contextWindowTokens: number;
@@ -74,10 +83,10 @@ async function reconcile(options: SyncOptions): Promise<ModelSyncResult> {
   }
   const desired = new Map(seed.map((model) => {
     const id = huaweiModelId(model.model_name);
-    return [id, resolveEnvRefsForLiteLLM({
+    return [id, {
       ...model,
       model_info: { ...model.model_info, id, db_model: true }
-    })];
+    }] as const;
   }));
   if (desired.size !== seed.length) throw new HttpError(400, "Catalog deployment IDs overlap");
   try {
@@ -99,20 +108,33 @@ async function reconcile(options: SyncOptions): Promise<ModelSyncResult> {
     }
   }
 
+  const newModels = new Map([...desired].filter(([id]) => !existing.has(id))
+    .map(([id, model]) => [id, resolveEnvRefsForLiteLLM(model)]));
   let created = 0;
   let updated = 0;
   let deleted = 0;
   for (const [id, model] of desired) {
     if (existing.has(id)) {
-      const { id: _id, ...modelInfo } = model.model_info;
+      const { model: upstreamModel, api_base, ...params } = model.litellm_params;
+      const { key, max_tokens, max_input_tokens, max_output_tokens, supports_system_messages,
+        supports_function_calling, supports_vision, huawei_maas, huawei_catalog_managed } = model.model_info;
+      const prices = {
+        input_cost_per_token: params.input_cost_per_token,
+        output_cost_per_token: params.output_cost_per_token,
+        cache_read_input_token_cost: params.cache_read_input_token_cost
+      };
       await options.litellm.request(`/model/${encodeURIComponent(id)}/update`, options.token, {
         method: "PATCH",
-        body: JSON.stringify({ ...model, model_info: modelInfo })
+        body: JSON.stringify({
+          litellm_params: { model: upstreamModel, api_base, ...prices },
+          model_info: { key, max_tokens, max_input_tokens, max_output_tokens, supports_system_messages,
+            supports_function_calling, supports_vision, huawei_maas, huawei_catalog_managed, ...prices }
+        })
       });
       updated++;
     } else {
       await options.litellm.request("/model/new", options.token, {
-        method: "POST", body: JSON.stringify(model)
+        method: "POST", body: JSON.stringify(newModels.get(id))
       });
       created++;
     }
@@ -170,9 +192,11 @@ export function modelEntries(catalog: HuaweiCatalog) {
   return catalog.models.map((model) => {
     const inputPrice = model.pricing.input[0].tokenPriceUsdPerMillion;
     const outputPrice = model.pricing.output[0].tokenPriceUsdPerMillion;
+    const cached = model.pricing.cachedInput?.[0].tokenPriceUsdPerMillion ?? inputPrice;
     const costPerToken = {
       input_cost_per_token: inputPrice / 1_000_000,
-      output_cost_per_token: outputPrice / 1_000_000
+      output_cost_per_token: outputPrice / 1_000_000,
+      cache_read_input_token_cost: cached / 1_000_000
     };
     const tiered = model.pricing.input.length > 1 || model.pricing.output.length > 1;
     const supportsVision = model.modalities?.input?.includes("image") ?? false;
@@ -216,7 +240,7 @@ export function modelEntries(catalog: HuaweiCatalog) {
 export function validateCatalog(catalog: HuaweiCatalog): void {
   if (catalog.provider !== "Huawei Cloud") throw new Error("catalog provider must be Huawei Cloud");
   if (catalog.service !== "MaaS") throw new Error("catalog service must be MaaS");
-  if (!catalog.endpoints || !catalog.endpoints.openaiCompatible) throw new Error("catalog must include endpoints.openaiCompatible");
+  if (!catalog.endpoints || typeof catalog.endpoints.openaiCompatible !== "string" || !catalog.endpoints.openaiCompatible) throw new Error("catalog must include endpoints.openaiCompatible");
   if (!Array.isArray(catalog.models) || !catalog.models.length) throw new Error("catalog must include at least one model");
 
   const seen = new Set<string>();
@@ -227,6 +251,20 @@ export function validateCatalog(catalog: HuaweiCatalog): void {
     if (typeof model.name !== "string" || !model.name) throw new Error(`models[${index}].name must be a non-empty string`);
     validateRanges(model.pricing?.input, `${model.id}.pricing.input`);
     validateRanges(model.pricing?.output, `${model.id}.pricing.output`);
+    if ("cachedInput" in model.pricing) validateRanges(model.pricing.cachedInput, `${model.id}.pricing.cachedInput`);
+    if ("offPeak" in model.pricing) {
+      const offPeak = model.pricing.offPeak;
+      const label = `${model.id}.pricing.offPeak`;
+      if (!offPeak || typeof offPeak !== "object") throw new Error(`${label} must be an object`);
+      for (const field of ["input", "output", "cachedInput"] as const) validateRanges(offPeak[field], `${label}.${field}`);
+      const { startHour, endHour, utcOffsetHours } = offPeak;
+      if (![startHour, endHour].every((hour) => Number.isInteger(hour) && hour >= 0 && hour <= 23) || startHour === endHour) {
+        throw new Error(`${label} must have distinct hours in the range 0–23`);
+      }
+      if (!Number.isInteger(utcOffsetHours) || Math.abs(utcOffsetHours) > 23) {
+        throw new Error(`${label}.utcOffsetHours must be an integer in the range -23–23`);
+      }
+    }
     for (const key of ["contextWindowTokens", "maxInputTokens", "maxOutputTokens"] as const) {
       if (!Number.isInteger(model.limits?.[key]) || model.limits[key] <= 0) throw new Error(`${model.id}.limits.${key} must be a positive integer`);
     }
@@ -237,10 +275,12 @@ function validateRanges(ranges: PriceRange[] | undefined, label: string): void {
   if (!Array.isArray(ranges) || !ranges.length) throw new Error(`${label} must include at least one price range`);
   let previousEnd = -1;
   ranges.forEach((range, index) => {
+    if (!range || typeof range !== "object") throw new Error(`${label}[${index}] must be an object`);
     if (!Number.isInteger(range.start) || range.start < 0) throw new Error(`${label}[${index}].start must be a non-negative integer`);
     if (!Number.isInteger(range.end) || range.end < range.start) throw new Error(`${label}[${index}].end must be an integer >= start`);
     if (range.start <= previousEnd) throw new Error(`${label}[${index}] overlaps the previous range`);
-    if (typeof range.tokenPriceUsdPerMillion !== "number" || range.tokenPriceUsdPerMillion <= 0) throw new Error(`${label}[${index}].tokenPriceUsdPerMillion must be positive`);
+    if (range.start > previousEnd + 1) throw new Error(`${label}[${index}] leaves a gap after the previous range`);
+    if (!Number.isFinite(range.tokenPriceUsdPerMillion) || range.tokenPriceUsdPerMillion <= 0) throw new Error(`${label}[${index}].tokenPriceUsdPerMillion must be positive`);
     previousEnd = range.end;
   });
 }

@@ -27,3 +27,21 @@ insert_after(
     "    for _client_bucket in _normalized_metadata_by_field.values():\n"
     "        strip_reserved_metadata(_client_bucket)",
 )
+insert_after(
+    proxy / "litellm_pre_call_utils.py",
+    "        spend_logs_metadata: Final = LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(headers)",
+    "        from huawei_proxy_transport import strip_reserved_metadata\n"
+    "        strip_reserved_metadata(spend_logs_metadata)",
+)
+# LiteLLM calculates spend from the assembled response before dispatching callbacks.
+insert_after(
+    site_packages / "litellm" / "litellm_core_utils" / "litellm_logging.py",
+    "        priced_result: Final = (\n"
+    "            response_result.response\n"
+    "            if isinstance(response_result, (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent))\n"
+    "            else response_result\n"
+    "        )",
+    "        if self._is_assembled_stream_success(priced_result):\n"
+    "            from huawei_proxy_transport import price_stream_response\n"
+    "            price_stream_response(priced_result, self.model_call_details, self.start_time)",
+)

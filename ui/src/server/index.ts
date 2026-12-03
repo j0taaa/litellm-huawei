@@ -3,15 +3,16 @@ import { fileURLToPath } from "node:url";
 import cookie from "@fastify/cookie";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
-import pg from "pg";
+import pg, { type PoolClient } from "pg";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { arrayFrom, filenamePart, normalizeModelInfoResponse, objectField, publicSession, sendCsv, stringArrayField, stringField } from "./http-utils.js";
 import { HttpError, LiteLLMClient } from "./litellm.js";
+import { pruneAssignments, updateKey, withMetadataLock } from "./metadata-transaction.js";
 import { syncHuaweiModels } from "./model-sync.js";
-import { PromptPolicyStore, assignmentInputSchema, keyIdentifier, policyInputSchema } from "./prompt-policies.js";
+import { PromptPolicyStore, assignmentInputSchema, policyInputSchema } from "./prompt-policies.js";
 import { PromptSkillStore, skillAssignmentInputSchema, skillInputSchema } from "./prompt-skills.js";
 import { SessionStore, verifyLiteLLMToken } from "./session.js";
 import { SqlStats } from "./sql-stats.js";
@@ -23,7 +24,7 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
 }), litellm = new LiteLLMClient(config.litellmBaseUrl)) {
   const promptPolicies = new PromptPolicyStore(pool, litellm);
   const promptSkills = new PromptSkillStore(pool, litellm);
-  const sessions = new SessionStore(pool);
+  const sessions = new SessionStore(pool, config.sessionSecret);
   const stats = new SqlStats(pool);
   const app = Fastify({
     logger: true,
@@ -50,6 +51,7 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
 
   await app.register(cookie);
   await app.register(helmet, {
+    hsts: { maxAge: 31536000, includeSubDomains: false },
     frameguard: { action: "deny" },
     referrerPolicy: { policy: "no-referrer" },
     contentSecurityPolicy: {
@@ -213,52 +215,58 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
   app.post("/api/keys", async (request, reply) => {
     const session = await requireAdmin(request, reply);
     const body = request.body as Record<string, unknown> || {};
-    const promptPolicyIds = stringArrayField(body, "prompt_policy_ids");
-    const promptSkillIds = stringArrayField(body, "prompt_skill_ids");
-    const metadata = await metadataForKey(null, stringField(body, "team_id"), objectField(body, "metadata"));
-    const payload: Record<string, unknown> = { ...body, metadata };
-    delete payload.prompt_policy_ids;
-    delete payload.prompt_skill_ids;
-    const result = await litellm.request<Record<string, unknown>>("/key/generate", session.litellmKey, {
-      method: "POST",
-      body: JSON.stringify(payload)
+    const policyIds = assignmentIds(body, "prompt_policy_ids") ?? [];
+    const skillIds = assignmentIds(body, "prompt_skill_ids") ?? [];
+    return withMetadataLock(pool, async (client, compensate) => {
+      await validateKeyAssignments(client, policyIds, skillIds);
+      const assigned = Boolean(policyIds.length || skillIds.length);
+      const team = stringField(body, "team_id");
+      const metadata = await metadataForKey(client, null, team, objectField(body, "metadata"));
+      const payload: Record<string, unknown> = { ...body, metadata, ...(assigned ? { blocked: true } : {}) };
+      delete payload.prompt_policy_ids;
+      delete payload.prompt_skill_ids;
+      const result = await litellm.request<Record<string, unknown>>("/key/generate", session.litellmKey, {
+        method: "POST", body: JSON.stringify(payload)
+      });
+      const key = stringField(result, "key") || stringField(result, "token");
+      if (!key) throw new HttpError(502, "LiteLLM did not return the generated key");
+      compensate(() => deleteGeneratedKey(session.litellmKey, key));
+      if (!assigned) return result;
+      const created = await litellm.keyInfo(session.litellmKey, key);
+      const id = stringField(created, "token");
+      if (!id) throw new HttpError(502, "LiteLLM did not return the generated key identifier");
+      await promptPolicies.replaceTargetAssignments(client, "key", id, policyIds);
+      await promptSkills.replaceTargetAssignments(client, "key", id, skillIds);
+      const effective = await metadataForKey(client, id, team, objectField(created, "metadata"));
+      const blocked = body.blocked === true;
+      await litellm.request("/key/update", session.litellmKey, {
+        method: "POST", body: JSON.stringify({ key: id, metadata: effective, blocked })
+      });
+      return { ...result, blocked };
     });
-    if (promptPolicyIds.length || promptSkillIds.length) {
-      const createdKey = await findGeneratedLiteLLMKey(session.litellmKey, result);
-      if (createdKey) {
-        const createdKeyId = keyIdentifier(createdKey);
-        await promptPolicies.setKeyPolicyAssignments(createdKeyId, promptPolicyIds, session.litellmKey);
-        await promptSkills.setKeySkillAssignments(createdKeyId, promptSkillIds, session.litellmKey);
-      }
-    }
-    return result;
   });
 
   app.patch("/api/keys/:key", async (request, reply) => {
     const session = await requireAdmin(request, reply);
     const params = z.object({ key: z.string().min(1) }).parse(request.params);
     const body = request.body as Record<string, unknown> || {};
-    const promptPolicyIds = stringArrayField(body, "prompt_policy_ids");
-    const promptSkillIds = stringArrayField(body, "prompt_skill_ids");
-    const existing = await litellm.keyInfo(session.litellmKey, params.key);
-    if (existing.deleted_at) throw new HttpError(404, "Key no longer exists");
-    const teamId = body.team_id === undefined ? stringField(existing, "team_id") : stringField(body, "team_id");
-    const requestedMetadata = mergeEditedMetadata(objectField(existing, "metadata"), objectField(body, "metadata"));
-    const metadata = await metadataForKey(params.key, teamId, requestedMetadata);
-    const payload: Record<string, unknown> = { ...body, key: params.key, metadata };
-    delete payload.prompt_policy_ids;
-    delete payload.prompt_skill_ids;
-    const result = await litellm.request("/key/update", session.litellmKey, {
-      method: "POST",
-      body: JSON.stringify(payload)
+    const policyIds = assignmentIds(body, "prompt_policy_ids");
+    const skillIds = assignmentIds(body, "prompt_skill_ids");
+    return withMetadataLock(pool, async (client, compensate) => {
+      await validateKeyAssignments(client, policyIds, skillIds);
+      const existing = await litellm.keyInfo(session.litellmKey, params.key);
+      if (existing.deleted_at) throw new HttpError(404, "Key no longer exists");
+      const id = stringField(existing, "token") || params.key;
+      if (policyIds) await promptPolicies.replaceTargetAssignments(client, "key", id, policyIds);
+      if (skillIds) await promptSkills.replaceTargetAssignments(client, "key", id, skillIds);
+      const teamId = body.team_id === undefined ? stringField(existing, "team_id") : stringField(body, "team_id");
+      const requested = mergeEditedMetadata(objectField(existing, "metadata"), objectField(body, "metadata"));
+      const metadata = await metadataForKey(client, id, teamId, requested);
+      const payload: Record<string, unknown> = { ...body, metadata };
+      delete payload.prompt_policy_ids;
+      delete payload.prompt_skill_ids;
+      return updateKey(litellm, session.litellmKey, id, existing, payload, compensate);
     });
-    if (body.prompt_policy_ids !== undefined) {
-      await promptPolicies.setKeyPolicyAssignments(params.key, promptPolicyIds, session.litellmKey);
-    }
-    if (body.prompt_skill_ids !== undefined) {
-      await promptSkills.setKeySkillAssignments(params.key, promptSkillIds, session.litellmKey);
-    }
-    return result;
   });
 
   app.delete("/api/keys", async (request, reply) => {
@@ -267,11 +275,15 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
     if (!body.keys?.length && !body.key_aliases?.length) {
       throw new HttpError(400, "Select a key to delete");
     }
-    return litellm.request("/key/delete", session.litellmKey, { method: "POST", body: JSON.stringify(body) });
+    return withMetadataLock(pool, async (client) => {
+      const result = await litellm.request("/key/delete", session.litellmKey, { method: "POST", body: JSON.stringify(body) });
+      await pruneDeletedTargets(client);
+      return result;
+    });
   });
 
   app.get("/api/teams", async (request, reply) => {
-    const session = await requireSession(request, reply);
+    const session = await requireAdmin(request, reply);
     return litellm.request("/team/list", session.litellmKey);
   });
 
@@ -301,17 +313,17 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
     const promptPolicyIds = stringArrayField(body, "prompt_policy_ids");
     const promptSkillIds = stringArrayField(body, "prompt_skill_ids");
     const payload: Record<string, unknown> = { ...body, team_id: params.teamId };
-    if (body.metadata !== undefined) {
-      const info = await litellm.request<Record<string, unknown>>(
-        `/team/info?${new URLSearchParams({ team_id: params.teamId })}`, session.litellmKey
-      );
-      payload.metadata = mergeEditedMetadata(objectField(objectField(info, "team_info"), "metadata"), objectField(body, "metadata"));
-    }
     delete payload.prompt_policy_ids;
     delete payload.prompt_skill_ids;
-    const result = await litellm.request("/team/update", session.litellmKey, {
-      method: "POST",
-      body: JSON.stringify(payload)
+    const result = await withMetadataLock(pool, async (client) => {
+      await validateKeyAssignments(client, promptPolicyIds, promptSkillIds);
+      if (body.metadata !== undefined) {
+        const info = await litellm.request<Record<string, unknown>>(
+          `/team/info?${new URLSearchParams({ team_id: params.teamId })}`, session.litellmKey
+        );
+        payload.metadata = mergeEditedMetadata(objectField(objectField(info, "team_info"), "metadata"), objectField(body, "metadata"));
+      }
+      return litellm.request("/team/update", session.litellmKey, { method: "POST", body: JSON.stringify(payload) });
     });
     if (body.prompt_policy_ids !== undefined) {
       await promptPolicies.setTeamPolicyAssignments(params.teamId, promptPolicyIds, session.litellmKey);
@@ -325,15 +337,18 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
   app.delete("/api/teams/:teamId", async (request, reply) => {
     const session = await requireAdmin(request, reply);
     const params = z.object({ teamId: z.string() }).parse(request.params);
-    return litellm.request("/team/delete", session.litellmKey, {
-      method: "POST",
-      body: JSON.stringify({ team_ids: [params.teamId] })
+    return withMetadataLock(pool, async (client) => {
+      const result = await litellm.request("/team/delete", session.litellmKey, {
+        method: "POST", body: JSON.stringify({ team_ids: [params.teamId] })
+      });
+      await pruneDeletedTargets(client);
+      return result;
     });
   });
 
   app.get("/api/prompt-policies", async (request, reply) => {
     await requireAdmin(request, reply);
-    return { policies: await promptPolicies.list() };
+    return promptPolicies.list();
   });
 
   app.post("/api/prompt-policies", async (request, reply) => {
@@ -362,7 +377,7 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
 
   app.get("/api/skills", async (request, reply) => {
     await requireAdmin(request, reply);
-    return { skills: await promptSkills.list() };
+    return promptSkills.list();
   });
 
   app.post("/api/skills", async (request, reply) => {
@@ -552,15 +567,30 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
     }
   }
 
-  async function metadataForKey(keyId: string | null, teamId: string | null, existingMetadata: Record<string, unknown> | null | undefined) {
-    const withPolicies = await promptPolicies.metadataForKey(keyId, teamId, existingMetadata);
-    return promptSkills.metadataForKey(keyId, teamId, withPolicies);
+  async function validateKeyAssignments(client: PoolClient, policies: string[] = [], skills: string[] = []) {
+    await promptPolicies.validateIds(client, policies);
+    await promptSkills.validateIds(client, skills);
   }
 
-  async function findGeneratedLiteLLMKey(litellmKey: string, result: Record<string, unknown>) {
-    const key = stringField(result, "token") || stringField(result, "key");
-    if (!key) throw new HttpError(502, "LiteLLM did not return the generated key");
-    return litellm.keyInfo(litellmKey, key);
+  async function pruneDeletedTargets(client: PoolClient) {
+    await pruneAssignments(client, "prompt_policy_assignments");
+    await pruneAssignments(client, "prompt_skill_assignments");
+  }
+
+  async function metadataForKey(client: PoolClient, keyId: string | null, teamId: string | null, existing: Record<string, unknown>) {
+    const withPolicies = await promptPolicies.metadataForKey(client, keyId, teamId, existing);
+    return promptSkills.metadataForKey(client, keyId, teamId, withPolicies);
+  }
+
+  async function deleteGeneratedKey(token: string, key: string) {
+    try {
+      await litellm.request("/key/delete", token, { method: "POST", body: JSON.stringify({ keys: [key] }) });
+    } catch (error) {
+      if (error instanceof HttpError && error.statusCode === 404) return;
+      await litellm.request("/key/update", token, {
+        method: "POST", body: JSON.stringify({ key, blocked: true })
+      });
+    }
   }
 
   function isHuaweiProviderAuthError(message: string) {
@@ -583,6 +613,11 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
       .map((row) => stringField(row, "team_alias") === alias ? stringField(row, "team_id") : null)
       .find((id): id is string => Boolean(id)) || null;
   }
+}
+
+function assignmentIds(body: Record<string, unknown>, field: string): string[] | undefined {
+  if (body[field] === undefined) return undefined;
+  return z.object({ [field]: z.array(z.string().min(1)) }).parse(body)[field];
 }
 
 function mergeEditedMetadata(existing: Record<string, unknown>, incoming: Record<string, unknown>) {

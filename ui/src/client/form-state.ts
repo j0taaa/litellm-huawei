@@ -464,7 +464,11 @@ export function modelPayload(form: ModelFormState, existing: ModelInfo | null): 
       supports_vision: form.supports_vision,
       currency: existing?.model_info?.huawei_maas?.currency || "USD",
       pricing_unit: existing?.model_info?.huawei_maas?.pricing_unit || "1M tokens",
-      pricing: form.tiered_pricing ? huaweiPricing : { input: [], output: [] }
+      pricing: {
+        ...existing?.model_info?.huawei_maas?.pricing,
+        ...(form.tiered_pricing ? huaweiPricing : existing?.model_info?.huawei_maas?.tiered_pricing
+          ? { input: [], output: [] } : {})
+      }
     }),
     supports_vision: form.supports_vision ? true : undefined
   });

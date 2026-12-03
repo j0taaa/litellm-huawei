@@ -3,11 +3,14 @@ const exportColumns = [
   "prompt_tokens", "completion_tokens", "total_tokens", "end_user", "request_id", "call_type"
 ] as const;
 
+export const spendCsvHeader = exportColumns.join(",") + "\r\n";
+
+export function spendCsvRow(row: Record<string, unknown>): string {
+  return exportColumns.map((column) => csvCell(row[column] ?? "")).join(",") + "\r\n";
+}
+
 export function spendLogsToCsv(rows: Array<Record<string, unknown>>): string {
-  return [
-    exportColumns.join(","),
-    ...rows.map((row) => exportColumns.map((column) => csvCell(row[column] ?? "")).join(","))
-  ].join("\r\n") + "\r\n";
+  return spendCsvHeader + rows.map(spendCsvRow).join("");
 }
 
 function csvCell(value: unknown): string {

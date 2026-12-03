@@ -90,6 +90,25 @@ describe("model catalog sync", () => {
     expect(() => validateCatalog(invalid)).toThrow("overlaps");
   });
 
+  it.each([
+    { cachedInput: [] },
+    { offPeak: { startHour: 21 } },
+    { cachedInput: [{ start: 1, end: 5, tokenPriceUsdPerMillion: 1 }] },
+    { cachedInput: [{ start: 0, end: 5, tokenPriceUsdPerMillion: true }] }
+  ])("rejects invalid optional pricing %j", (additional) => {
+    const model = catalog.models[0];
+    const pricing = { ...model.pricing, ...additional };
+    expect(() => modelEntries({ ...catalog, models: [{ ...model, pricing }] } as typeof catalog)).toThrow();
+  });
+
+  it("writes cached input pricing into the deployment", () => {
+    const model = catalog.models[0];
+    const cachedInput = [{ start: 0, end: 100, tokenPriceUsdPerMillion: 0.03 }];
+    const [entry] = modelEntries({ ...catalog, models: [{ ...model, pricing: { ...model.pricing, cachedInput } }] });
+    expect(entry.litellm_params.cache_read_input_token_cost).toBeCloseTo(0.00000003);
+    expect(entry.model_info.cache_read_input_token_cost).toBeCloseTo(0.00000003);
+  });
+
   it("loads local catalog files", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "huawei-catalog-"));
     try {
@@ -112,7 +131,9 @@ describe("model catalog sync", () => {
           return {
             data: [
               { model_name: "old", model_info: { id: "huawei-maas-old", huawei_catalog_managed: true } },
-              { ...modelEntries(catalog)[0], model_info: { ...modelEntries(catalog)[0].model_info, id: "huawei-maas-deepseek-v4-flash" } },
+              { ...modelEntries(catalog)[0], model_name: "operator-alias",
+                litellm_params: { ...modelEntries(catalog)[0].litellm_params, api_key: "operator-credential" },
+                model_info: { ...modelEntries(catalog)[0].model_info, id: "huawei-maas-deepseek-v4-flash" } },
               { model_name: "custom", model_info: { id: "custom-model", huawei_maas: { id: "openrouter/example" } } }
             ]
           };
@@ -141,7 +162,11 @@ describe("model catalog sync", () => {
         "resolved-maas-key"
       ]);
       expect(calls.filter((call) => call.path === "/model/delete").map((call) => call.body.id)).toEqual(["huawei-maas-old"]);
-      expect(calls.find((call) => call.path === "/model/huawei-maas-deepseek-v4-flash/update")?.body.model_info.huawei_catalog_managed).toBe(true);
+      const patch = calls.find((call) => call.path === "/model/huawei-maas-deepseek-v4-flash/update")?.body;
+      expect(patch.model_info.huawei_catalog_managed).toBe(true);
+      expect(patch).not.toHaveProperty("model_name");
+      expect(patch.litellm_params).not.toHaveProperty("api_key");
+      expect(patch.litellm_params).not.toHaveProperty("litellm_credential_name");
       expect((await stat(path.join(generatedDir, "model_seed.json"))).mode & 0o777).toBe(0o644);
     } finally {
       await rm(dir, { recursive: true, force: true });

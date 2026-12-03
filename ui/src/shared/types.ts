@@ -42,6 +42,8 @@ export type TeamRow = {
   members_with_roles?: Array<{ user_id: string; role: string }>;
 };
 
+type ModelPriceRange = { start: number; end: number; tokenPriceUsdPerMillion: number };
+
 export type ModelInfo = {
   upstream_model?: string;
   display_name?: string;
@@ -70,8 +72,17 @@ export type ModelInfo = {
       currency: string;
       pricing_unit?: string;
       pricing: {
-        input: Array<{ start: number; end: number; tokenPriceUsdPerMillion: number }>;
-        output: Array<{ start: number; end: number; tokenPriceUsdPerMillion: number }>;
+        input: ModelPriceRange[];
+        output: ModelPriceRange[];
+        cachedInput?: ModelPriceRange[];
+        offPeak?: {
+          startHour: number;
+          endHour: number;
+          utcOffsetHours: number;
+          input: ModelPriceRange[];
+          output: ModelPriceRange[];
+          cachedInput: ModelPriceRange[];
+        };
       };
     };
   };

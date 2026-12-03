@@ -2,20 +2,46 @@
 
 import hashlib
 import hmac
+import os
 from contextvars import ContextVar
-from secrets import token_urlsafe
+from secrets import token_bytes
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 _HELPER_HEADER = b"x-huawei-local-helper"
-_HELPER_SECRET = token_urlsafe(32).encode("ascii")
+_PROCESS_SECRET = token_bytes(32)
+
+
+def proxy_secret(purpose):
+    salt = os.environ.get("LITELLM_SALT_KEY")
+    source = salt.encode("utf-8") if salt else _PROCESS_SECRET
+    return hmac.digest(source, ("huawei-litellm/" + purpose).encode("ascii"), "sha256")
+
+
+_HELPER_SECRET = proxy_secret("local-helper").hex().encode("ascii")
+stream_pricer = None
+
+
+def price_stream_response(result, details, start_time):
+    if stream_pricer is not None:
+        stream_pricer(result, details, start_time)
+
+
+def proxy_metadata(data):
+    field = "litellm_metadata" if isinstance(data.get("litellm_metadata"), dict) else "metadata"
+    if not isinstance(data.get(field), dict):
+        data[field] = {}
+    return data[field]
+
 _KEY_HEADERS = {b"authorization", b"x-litellm-api-key", b"api-key", b"x-api-key"}
 _request_auth = ContextVar("huawei_request_auth", default=((), False))
 
 
 class HuaweiProxyTransport:
     def __init__(self, app):
+        if not os.environ.get("LITELLM_SALT_KEY"):
+            raise RuntimeError("LITELLM_SALT_KEY is required for Huawei proxy workers")
         self.app = app
 
     async def __call__(self, scope, receive, send):

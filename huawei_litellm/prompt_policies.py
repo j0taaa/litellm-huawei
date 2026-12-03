@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 import regex
-from dataclasses import dataclass
-from typing import Any
+
+from huawei_proxy_transport import proxy_metadata
 
 
 @dataclass(frozen=True)
@@ -35,27 +37,68 @@ class PromptPolicyBlocked(Exception):
 
 
 REGEX_TIMEOUT_SECONDS = 0.025
-MAX_PATTERN_LENGTH = 4096
+MAX_PATTERN_LENGTH = 512
+_PATTERN_TOKENS = re.compile(r"\\.|\[(?:\\.|[^\]\\])*\]|\{\d+(?:,\d*)?\}|.", re.DOTALL)
+_QUANTIFIER = re.compile(r"^[*+?{]")
+_UNPORTABLE_ESCAPE = re.compile(r"^\\(?:[1-9pPkKcCuUxX]|0\d)")
+_UNPORTABLE_CLASS_ESCAPE = re.compile(r"\\[pPcCuU]")
 
 
 @lru_cache(maxsize=512)
 def _compile_pattern(pattern: str, flags: int):
     if len(pattern) > MAX_PATTERN_LENGTH:
         raise ValueError(f"pattern exceeds {MAX_PATTERN_LENGTH} characters")
+    tokens = _PATTERN_TOKENS.findall(pattern)
+    unbounded = []
+    repeats = optionals = 0
+    for index, token in enumerate(tokens):
+        previous = tokens[index - 1] if index else ""
+        if token == "(" and tokens[index + 1:index + 2] == ["?"] and tokens[index + 2:index + 3] != [":"]:
+            raise ValueError("Use plain or noncapturing groups")
+        if token == "?" and previous == "(":
+            continue
+        if (_UNPORTABLE_ESCAPE.match(token) or
+                token.startswith("[") and _UNPORTABLE_CLASS_ESCAPE.search(token)):
+            raise ValueError("Use portable character classes and literal characters")
+        if not _QUANTIFIER.match(token):
+            continue
+        if token == "?" and _QUANTIFIER.match(previous):
+            continue
+        if previous == ")":
+            raise ValueError("Repeating a group is unsupported")
+        if token.startswith("{") and any(int(n) > 256 for n in re.findall(r"\d+", token)):
+            raise ValueError("A repeat cannot exceed 256 characters")
+        if token == "?":
+            optionals += 1
+        elif not re.fullmatch(r"\{\d+\}", token):
+            repeats += 1
+        if optionals > 6 or repeats > 2:
+            raise ValueError("Too many variable repetitions or optional elements")
+        if token in ("*", "+") or token.endswith(",}"):
+            unbounded.append(index)
+    if len(unbounded) == 2:
+        first, second = unbounded
+        between = tokens[first + 1:second - 1]
+        if between[:1] == ["?"]:
+            between = between[1:]
+        if (len(between) != 1 or len(between[0]) != 1 or between[0] in ".*+?()[]{}|^$\\" or
+                any(re.fullmatch(tokens[i - 1], between[0], re.IGNORECASE) for i in unbounded)):
+            raise ValueError("Separate unbounded repetitions with a literal character excluded from both")
+
     # Validate against Python re before compiling with the timeout-capable engine.
     re.compile(pattern, flags)
     return regex.compile(pattern, flags | regex.VERSION0)
 
 
 def apply_helper_text_policies(text: str, metadata: dict[str, Any] | None) -> str:
-    return _apply_prompt_policies({"input": text}, metadata, include_append=False).data["input"]
+    return _apply_prompt_policies({"input": text}, metadata, stage="inspect").data["input"]
 
 
-def apply_prompt_policies(data: dict[str, Any], metadata: dict[str, Any] | None) -> PromptPolicyResult:
-    return _apply_prompt_policies(data, metadata, include_append=True)
+def apply_prompt_policies(data: dict[str, Any], metadata: dict[str, Any] | None, *, stage: str = "all") -> PromptPolicyResult:
+    return _apply_prompt_policies(data, metadata, stage=stage)
 
 
-def _apply_prompt_policies(data: dict[str, Any], metadata: dict[str, Any] | None, *, include_append: bool) -> PromptPolicyResult:
+def _apply_prompt_policies(data: dict[str, Any], metadata: dict[str, Any] | None, *, stage: str) -> PromptPolicyResult:
     rules = prompt_policy_rules_from_metadata(metadata)
     if not rules:
         return PromptPolicyResult(data=data, matches=())
@@ -63,7 +106,7 @@ def _apply_prompt_policies(data: dict[str, Any], metadata: dict[str, Any] | None
     matches: list[dict[str, Any]] = []
     targets = _user_text_targets(data)
     for rule in rules:
-        if rule.action == "append" and not include_append:
+        if stage != "all" and (rule.action == "append") != (stage == "append"):
             continue
         compiled = _compile_pattern(rule.pattern, rule.flags)
         for target in targets:
@@ -72,11 +115,9 @@ def _apply_prompt_policies(data: dict[str, Any], metadata: dict[str, Any] | None
                 if not compiled.search(value, timeout=REGEX_TIMEOUT_SECONDS):
                     continue
                 if rule.action == "redact":
-                    target.set(compiled.sub(rule.replacement, value, timeout=REGEX_TIMEOUT_SECONDS))
+                    target.set(compiled.sub(lambda _: rule.replacement, value, timeout=REGEX_TIMEOUT_SECONDS))
             except TimeoutError as exc:
                 raise ValueError(f"regex evaluation timed out for rule {rule.id}") from exc
-            except (regex.error, IndexError) as exc:
-                raise ValueError(f"invalid replacement for rule {rule.id}") from exc
             match = {
                 "policy_id": rule.policy_id,
                 "policy_name": rule.policy_name,
@@ -94,9 +135,9 @@ def _apply_prompt_policies(data: dict[str, Any], metadata: dict[str, Any] | None
                 break
 
     if matches:
-        request_metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-        request_metadata["huawei_prompt_policy_matches"] = _summarize_matches(matches)
-        data["metadata"] = request_metadata
+        request_metadata = proxy_metadata(data)
+        previous = request_metadata.get("huawei_prompt_policy_matches", [])
+        request_metadata["huawei_prompt_policy_matches"] = [*previous, *_summarize_matches(matches)]
     return PromptPolicyResult(data=data, matches=tuple(matches))
 
 

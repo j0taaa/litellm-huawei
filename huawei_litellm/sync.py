@@ -58,6 +58,7 @@ def main() -> None:
     parser.add_argument("--catalog-out", default="generated/huawei_catalog.json")
     parser.add_argument("--seed-out", default="generated/model_seed.json")
     parser.add_argument("--no-runtime-assets", action="store_true", help="Do not copy callback/package files")
+    parser.add_argument("--generated-owner", type=int, help="Set ownership of the generated directory and catalog files")
     args = parser.parse_args()
 
     sync(
@@ -67,6 +68,10 @@ def main() -> None:
         Path(args.seed_out),
         include_runtime_assets=not args.no_runtime_assets,
     )
+    if args.generated_owner is not None:
+        paths = {Path(args.config_out), Path(args.catalog_out), Path(args.seed_out)}
+        for path in paths | {path.parent for path in paths}:
+            os.chown(path, args.generated_owner, -1)
 
 
 if __name__ == "__main__":

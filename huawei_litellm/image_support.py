@@ -8,7 +8,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from huawei_proxy_transport import open_helper_request
+from huawei_proxy_transport import open_helper_request, proxy_metadata
 
 
 @dataclass(frozen=True)
@@ -153,9 +153,8 @@ def _remove_images_and_append_analysis(data: dict[str, Any], extracted: str, vis
     if not appended and isinstance(messages, list):
         messages.append({"role": "user", "content": f"Image analysis:\n{extracted}"})
 
-    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    metadata = proxy_metadata(data)
     metadata["huawei_image_extraction"] = {"extracted": True, "model": vision_model}
-    data["metadata"] = metadata
 
 
 def _image_parts(data: dict[str, Any]) -> list[dict[str, Any]]:

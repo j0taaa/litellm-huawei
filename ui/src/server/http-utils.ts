@@ -1,7 +1,8 @@
+import type { Readable } from "node:stream";
 import type { FastifyReply } from "fastify";
 import type { UiSession } from "./session.js";
 
-export function sendCsv(reply: FastifyReply, filename: string, csv: string) {
+export function sendCsv(reply: FastifyReply, filename: string, csv: string | Readable) {
   return reply
     .header("Content-Type", "text/csv; charset=utf-8")
     .header("Content-Disposition", `attachment; filename="${filename}"`)

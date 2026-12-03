@@ -1,6 +1,8 @@
 import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
+  globalSetup: "./e2e/global-setup.ts",
+  workers: 2,
   testDir: "e2e",
   timeout: 30_000,
   use: {

@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { LiteLLMClient } from "./litellm.js";
 
-import { mutateMetadata, type KeyMetadataRow } from "./metadata-transaction.js";
+import { mutateMetadata, pruneAssignments, withMetadataLock, type KeyMetadataRow } from "./metadata-transaction.js";
 
 export const ruleSchema = z.object({
   id: z.string().min(1).optional(),
@@ -30,6 +30,7 @@ function validatePattern(pattern: string): string | undefined {
   // Groups may organize alternatives, but only individual characters/classes may repeat.
   // Reject Python/JS-specific group extensions, escapes and unbounded wildcard chains.
   const tokens = pattern.match(/\\.|\[(?:\\.|[^\]\\])*\]|\{\d+(?:,\d*)?\}|./gs) ?? [];
+  const unbounded: number[] = [];
   let repeats = 0;
   let optionals = 0;
   for (const [index, token] of tokens.entries()) {
@@ -37,6 +38,7 @@ function validatePattern(pattern: string): string | undefined {
       return "Use plain or noncapturing groups. Lookaround and inline flags are unsupported";
     }
     if (token === "?" && tokens[index - 1] === "(") continue;
+    if (token === "[]" || token === "[^]") return "Empty character classes are unsupported";
     if (/^\\(?:[1-9pPkKcCuUxX]|0\d)/.test(token) || /^\[/.test(token) && /\\[pPcCuU]/.test(token)) {
       return "Use portable character classes and literal characters instead of this escape";
     }
@@ -48,7 +50,21 @@ function validatePattern(pattern: string): string | undefined {
       return "A repeat cannot exceed 256 characters";
     }
     if (token === "?" && ++optionals > 6) return "Use at most six optional elements in a pattern";
-    if (token !== "?" && ++repeats > 2) return "Use at most two repetitions in a pattern";
+    if (token !== "?" && !/^\{\d+\}$/.test(token) && ++repeats > 2) {
+      return "Use at most two variable repetitions in a pattern";
+    }
+    if (token === "*" || token === "+" || /,\}$/.test(token)) unbounded.push(index);
+  }
+  if (unbounded.length === 2) {
+    const [first, second] = unbounded;
+    const between = tokens.slice(first + 1, second - 1);
+    if (between[0] === "?") between.shift(); // lazy suffix
+    const left = new RegExp(`^(?:${tokens[first - 1]})$`, "iu");
+    const right = new RegExp(`^(?:${tokens[second - 1]})$`, "iu");
+    const delimiter = between.length === 1 && /^[^.*+?()[\]{}|^$\\]$/u.test(between[0]) ? between[0] : "";
+    if (!delimiter || left.test(delimiter) || right.test(delimiter)) {
+      return "Separate unbounded repetitions with a literal character excluded from both";
+    }
   }
   return undefined;
 }
@@ -114,8 +130,14 @@ export class PromptPolicyStore {
   }
 
   async list() {
-    const [policies, assignments] = await Promise.all([this.policyRows(), this.assignmentRows()]);
-    return policies.map((policy) => serializePolicy(policy, assignments.filter((assignment) => assignment.policy_id === policy.id)));
+    return withMetadataLock(this.pool, async (client) => {
+      const removedAssignments = await pruneAssignments(client, "prompt_policy_assignments");
+      const [policies, assignments] = await Promise.all([this.policyRows(client), this.assignmentRows(client)]);
+      return {
+        policies: policies.map((policy) => serializePolicy(policy, assignments.filter((assignment) => assignment.policy_id === policy.id))),
+        removedAssignments
+      };
+    });
   }
 
   async create(input: PromptPolicyInput, token: string, assignments: PromptPolicyAssignment[] = []) {
@@ -143,10 +165,13 @@ export class PromptPolicyStore {
         [id, normalized.name, normalized.description, normalized.enabled, JSON.stringify(normalized.rules)]
       );
       if (!row.rows[0]) throw Object.assign(new Error("policy_not_found"), { statusCode: 404 });
-      const effective = assignments === undefined
-        ? (await this.assignmentRows(client)).filter((assignment) => assignment.policy_id === id)
-        : await this.replaceAssignments(client, id, assignments);
-      return serializePolicy(row.rows[0], effective);
+      const removed = await pruneAssignments(client, "prompt_policy_assignments");
+      if (assignments === undefined) {
+        const effective = (await this.assignmentRows(client)).filter((assignment) => assignment.policy_id === id);
+        return { ...serializePolicy(row.rows[0], effective), removedAssignments: removed };
+      }
+      const effective = await this.replaceAssignments(client, id, assignments);
+      return { ...serializePolicy(row.rows[0], effective), removedAssignments: removed + assignments.length - effective.length };
     });
   }
 
@@ -166,47 +191,43 @@ export class PromptPolicyStore {
   }
 
   private async replaceAssignments(client: PoolClient, id: string, assignments: PromptPolicyAssignment[]) {
-    for (const target of assignments) {
-      const targetTable = target.target_type === "team" ? '"LiteLLM_TeamTable"' : '"LiteLLM_VerificationToken"';
-      const identifier = target.target_type === "team" ? "team_id" : "token";
-      const row = await client.query(`SELECT 1 FROM ${targetTable} WHERE ${identifier} = $1`, [target.target_id]);
-      if (!row.rowCount) throw Object.assign(new Error("Assignment target no longer exists"), { statusCode: 400 });
-    }
     await client.query("DELETE FROM prompt_policy_assignments WHERE policy_id = $1", [id]);
     for (const assignment of assignments) {
       await client.query(
         `INSERT INTO prompt_policy_assignments (policy_id, target_type, target_id)
-         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+         SELECT $1, $2, $3
+         WHERE ($2 = 'key' AND EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" WHERE token = $3))
+            OR ($2 = 'team' AND EXISTS (SELECT 1 FROM "LiteLLM_TeamTable" WHERE team_id = $3))
+         ON CONFLICT DO NOTHING`,
         [id, assignment.target_type, assignment.target_id]
       );
     }
     return (await this.assignmentRows(client)).filter((assignment) => assignment.policy_id === id);
   }
 
-  async setKeyPolicyAssignments(id: string, ids: string[], token: string) {
-    return this.setTargetAssignments("key", id, ids, token);
+  async validateIds(client: PoolClient, ids: string[]) {
+    if (!ids.length) return;
+    const found = await client.query("SELECT id FROM prompt_policies WHERE id = ANY($1::text[])", [ids]);
+    if (found.rowCount !== new Set(ids).size) {
+      throw Object.assign(new Error("An assigned policy no longer exists"), { statusCode: 400 });
+    }
   }
 
   async setTeamPolicyAssignments(id: string, ids: string[], token: string) {
-    return this.setTargetAssignments("team", id, ids, token);
+    return this.change(token, (client) => this.replaceTargetAssignments(client, "team", id, ids), { type: "team", id });
   }
 
-  private async setTargetAssignments(type: "team" | "key", id: string, ids: string[], token: string) {
-    return this.change(token, async (client) => {
-      await client.query("DELETE FROM prompt_policy_assignments WHERE target_type = $1 AND target_id = $2", [type, id]);
-      const result = await client.query(
-        `INSERT INTO prompt_policy_assignments (policy_id, target_type, target_id)
-         SELECT id, $1, $2 FROM prompt_policies WHERE id = ANY($3::text[])`, [type, id, ids]
-      );
-      if (result.rowCount !== new Set(ids).size) {
-        throw Object.assign(new Error("An assigned policy no longer exists"), { statusCode: 400 });
-      }
-      return { ok: true };
-    }, { type, id });
+  async replaceTargetAssignments(client: PoolClient, type: "team" | "key", id: string, ids: string[]) {
+    await this.validateIds(client, ids);
+    await client.query("DELETE FROM prompt_policy_assignments WHERE target_type = $1 AND target_id = $2", [type, id]);
+    await client.query(
+      `INSERT INTO prompt_policy_assignments (policy_id, target_type, target_id)
+       SELECT id, $1, $2 FROM prompt_policies WHERE id = ANY($3::text[])`, [type, id, ids]
+    );
   }
 
-  async metadataForKey(keyId: string | null, teamId: string | null, existingMetadata: Record<string, unknown> | null | undefined) {
-    const createMetadata = await this.snapshot(this.pool);
+  async metadataForKey(client: PoolClient, keyId: string | null, teamId: string | null, existingMetadata: Record<string, unknown> | null | undefined) {
+    const createMetadata = await this.snapshot(client);
     return createMetadata({ token: keyId || undefined, team_id: teamId, metadata: existingMetadata });
   }
 
@@ -244,10 +265,6 @@ export class PromptPolicyStore {
     )).rows;
   }
 
-}
-
-export function keyIdentifier(row: KeyMetadataRow): string {
-  return row.token || row.key_name || "";
 }
 
 export function mergePolicyMetadata(existing: Record<string, unknown> | null | undefined, policies: Array<Record<string, unknown>>) {

@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { LiteLLMClient } from "./litellm.js";
 
-import { mutateMetadata, type KeyMetadataRow } from "./metadata-transaction.js";
+import { mutateMetadata, pruneAssignments, withMetadataLock, type KeyMetadataRow } from "./metadata-transaction.js";
 
 export const skillInputSchema = z.object({
   name: z.string().min(1),
@@ -66,8 +66,14 @@ export class PromptSkillStore {
   }
 
   async list() {
-    const [skills, assignments] = await Promise.all([this.skillRows(), this.assignmentRows()]);
-    return skills.map((skill) => serializeSkill(skill, assignments.filter((assignment) => assignment.skill_id === skill.id)));
+    return withMetadataLock(this.pool, async (client) => {
+      const removedAssignments = await pruneAssignments(client, "prompt_skill_assignments");
+      const [skills, assignments] = await Promise.all([this.skillRows(client), this.assignmentRows(client)]);
+      return {
+        skills: skills.map((skill) => serializeSkill(skill, assignments.filter((assignment) => assignment.skill_id === skill.id))),
+        removedAssignments
+      };
+    });
   }
 
   async create(input: PromptSkillInput, token: string, assignments: PromptSkillAssignment[] = []) {
@@ -93,10 +99,13 @@ export class PromptSkillStore {
         [id, input.name, input.description, input.enabled, input.instructions]
       );
       if (!row.rows[0]) throw Object.assign(new Error("skill_not_found"), { statusCode: 404 });
-      const effective = assignments === undefined
-        ? (await this.assignmentRows(client)).filter((assignment) => assignment.skill_id === id)
-        : await this.replaceAssignments(client, id, assignments);
-      return serializeSkill(row.rows[0], effective);
+      const removed = await pruneAssignments(client, "prompt_skill_assignments");
+      if (assignments === undefined) {
+        const effective = (await this.assignmentRows(client)).filter((assignment) => assignment.skill_id === id);
+        return { ...serializeSkill(row.rows[0], effective), removedAssignments: removed };
+      }
+      const effective = await this.replaceAssignments(client, id, assignments);
+      return { ...serializeSkill(row.rows[0], effective), removedAssignments: removed + assignments.length - effective.length };
     });
   }
 
@@ -116,47 +125,43 @@ export class PromptSkillStore {
   }
 
   private async replaceAssignments(client: PoolClient, id: string, assignments: PromptSkillAssignment[]) {
-    for (const target of assignments) {
-      const targetTable = target.target_type === "team" ? '"LiteLLM_TeamTable"' : '"LiteLLM_VerificationToken"';
-      const identifier = target.target_type === "team" ? "team_id" : "token";
-      const row = await client.query(`SELECT 1 FROM ${targetTable} WHERE ${identifier} = $1`, [target.target_id]);
-      if (!row.rowCount) throw Object.assign(new Error("Assignment target no longer exists"), { statusCode: 400 });
-    }
     await client.query("DELETE FROM prompt_skill_assignments WHERE skill_id = $1", [id]);
     for (const assignment of assignments) {
       await client.query(
         `INSERT INTO prompt_skill_assignments (skill_id, target_type, target_id)
-         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+         SELECT $1, $2, $3
+         WHERE ($2 = 'key' AND EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" WHERE token = $3))
+            OR ($2 = 'team' AND EXISTS (SELECT 1 FROM "LiteLLM_TeamTable" WHERE team_id = $3))
+         ON CONFLICT DO NOTHING`,
         [id, assignment.target_type, assignment.target_id]
       );
     }
     return (await this.assignmentRows(client)).filter((assignment) => assignment.skill_id === id);
   }
 
-  async setKeySkillAssignments(id: string, ids: string[], token: string) {
-    return this.setTargetAssignments("key", id, ids, token);
+  async validateIds(client: PoolClient, ids: string[]) {
+    if (!ids.length) return;
+    const found = await client.query("SELECT id FROM prompt_skills WHERE id = ANY($1::text[])", [ids]);
+    if (found.rowCount !== new Set(ids).size) {
+      throw Object.assign(new Error("An assigned skill no longer exists"), { statusCode: 400 });
+    }
   }
 
   async setTeamSkillAssignments(id: string, ids: string[], token: string) {
-    return this.setTargetAssignments("team", id, ids, token);
+    return this.change(token, (client) => this.replaceTargetAssignments(client, "team", id, ids), { type: "team", id });
   }
 
-  private async setTargetAssignments(type: "team" | "key", id: string, ids: string[], token: string) {
-    return this.change(token, async (client) => {
-      await client.query("DELETE FROM prompt_skill_assignments WHERE target_type = $1 AND target_id = $2", [type, id]);
-      const result = await client.query(
-        `INSERT INTO prompt_skill_assignments (skill_id, target_type, target_id)
-         SELECT id, $1, $2 FROM prompt_skills WHERE id = ANY($3::text[])`, [type, id, ids]
-      );
-      if (result.rowCount !== new Set(ids).size) {
-        throw Object.assign(new Error("An assigned skill no longer exists"), { statusCode: 400 });
-      }
-      return { ok: true };
-    }, { type, id });
+  async replaceTargetAssignments(client: PoolClient, type: "team" | "key", id: string, ids: string[]) {
+    await this.validateIds(client, ids);
+    await client.query("DELETE FROM prompt_skill_assignments WHERE target_type = $1 AND target_id = $2", [type, id]);
+    await client.query(
+      `INSERT INTO prompt_skill_assignments (skill_id, target_type, target_id)
+       SELECT id, $1, $2 FROM prompt_skills WHERE id = ANY($3::text[])`, [type, id, ids]
+    );
   }
 
-  async metadataForKey(keyId: string | null, teamId: string | null, existingMetadata: Record<string, unknown> | null | undefined) {
-    const createMetadata = await this.snapshot(this.pool);
+  async metadataForKey(client: PoolClient, keyId: string | null, teamId: string | null, existingMetadata: Record<string, unknown> | null | undefined) {
+    const createMetadata = await this.snapshot(client);
     return createMetadata({ token: keyId || undefined, team_id: teamId, metadata: existingMetadata });
   }
 

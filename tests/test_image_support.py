@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from huawei_litellm import image_support
 from huawei_litellm.image_support import ImageSupportConfig, apply_image_support
 
@@ -8,7 +10,8 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def test_image_extraction_runs_through_litellm_with_user_key(monkeypatch):
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+def test_image_extraction_runs_through_litellm_with_user_key(monkeypatch, bucket):
     payloads = []
 
     def fake_litellm_request(url, api_key, payload):
@@ -19,6 +22,7 @@ def test_image_extraction_runs_through_litellm_with_user_key(monkeypatch):
 
     data = {
         "model": "deepseek-v4-flash",
+        bucket: {},
         "messages": [
             {
                 "role": "user",
@@ -51,7 +55,7 @@ def test_image_extraction_runs_through_litellm_with_user_key(monkeypatch):
     assert payloads[0][2]["model"] == "gpt-4o-mini"
     assert "metadata" not in payloads[0][2]
     assert "Image analysis:\nA small chart with visible labels." in returned["messages"][0]["content"]
-    assert returned["metadata"]["huawei_image_extraction"] == {"extracted": True, "model": "gpt-4o-mini"}
+    assert returned[bucket]["huawei_image_extraction"] == {"extracted": True, "model": "gpt-4o-mini"}
 
 
 def test_image_extraction_requires_internal_key_when_user_key_is_unavailable(monkeypatch):

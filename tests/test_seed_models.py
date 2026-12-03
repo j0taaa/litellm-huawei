@@ -28,7 +28,7 @@ def test_seed_updates_owned_deployments_and_keeps_unmarked_models(monkeypatch, t
 
     existing = {
         "data": [
-            {"model_name": "catalog-model", "model_info": {"id": "huawei-maas-catalog-model", "huawei_catalog_managed": True}},
+            {"model_name": "operator-alias", "model_info": {"id": "huawei-maas-catalog-model", "huawei_catalog_managed": True}},
             {"model_name": "retired", "model_info": {"id": "huawei-maas-retired", "huawei_catalog_managed": True}},
             {"model_name": "my-router", "model_info": {"id": "custom-router", "huawei_maas": {"id": "my-router"}}},
         ]
@@ -42,7 +42,8 @@ def test_seed_updates_owned_deployments_and_keeps_unmarked_models(monkeypatch, t
     seed = tmp_path / "seed.json"
     seed.write_text(json.dumps([{
         "model_name": "catalog-model",
-        "litellm_params": {"model": "catalog-model"},
+        "litellm_params": {"model": "catalog-model", "api_key": "os.environ/HUAWEI_MAAS_API_KEY",
+                           "litellm_credential_name": "catalog-default"},
         "model_info": {},
     }]))
     monkeypatch.setattr(seed_models, "request_json", request)
@@ -55,10 +56,12 @@ def test_seed_updates_owned_deployments_and_keeps_unmarked_models(monkeypatch, t
         ("POST", "/model/delete"),
     ]
     assert calls[1][2]["model_info"]["huawei_catalog_managed"] is True
+    assert "model_name" not in calls[1][2]
+    assert calls[1][2]["litellm_params"] == {"model": "catalog-model"}
     assert calls[2][2] == {"id": "huawei-maas-retired"}
 
 
-def test_seed_validates_every_credential_before_contacting_litellm(monkeypatch, tmp_path):
+def test_seed_validates_every_new_credential_before_writing(monkeypatch, tmp_path):
     import json
 
     from huawei_litellm import seed_models
@@ -70,7 +73,11 @@ def test_seed_validates_every_credential_before_contacting_litellm(monkeypatch, 
         "model_info": {},
     }]))
     monkeypatch.delenv("HUAWEI_MAAS_API_KEY", raising=False)
-    monkeypatch.setattr(seed_models, "request_json", lambda *_args, **_kwargs: pytest.fail("Unexpected upstream call"))
+    def request(_base, path, _key, method="GET", **_kwargs):
+        assert (path, method) == ("/model/info", "GET")
+        return {"data": []}
+
+    monkeypatch.setattr(seed_models, "request_json", request)
 
     with pytest.raises(RuntimeError, match="HUAWEI_MAAS_API_KEY is required"):
         seed_models.seed_models("http://example.test", "mock-key", seed)

@@ -8,8 +8,9 @@ import type { SkillFormState } from "../types";
 
 export function SkillsPage() {
   const [mutationError, setMutationError] = useState("");
+  const [removedOnSave, setRemovedOnSave] = useState(0);
   const [deleting, setDeleting] = useState(false);
-  const { data, loading, error: loadError, reload } = useResource<{ skills: PromptSkill[] }>("/api/skills");
+  const { data, loading, error: loadError, reload } = useResource<{ skills: PromptSkill[]; removedAssignments?: number }>("/api/skills");
   const teamsResource = useResource<TeamRow[] | { teams?: TeamRow[]; data?: TeamRow[] }>("/api/teams");
   const [modalOpen, setModalOpen] = useState(false);
   const [editingSkill, setEditingSkill] = useState<PromptSkill | null>(null);
@@ -55,11 +56,10 @@ export function SkillsPage() {
           ...form.keyAssignments.map((target_id) => ({ target_type: "key", target_id }))
         ]
       };
-      if (editingSkill) {
-        await api(`/api/skills/${encodeURIComponent(editingSkill.id)}`, { method: "PATCH", body });
-      } else {
-        await api("/api/skills", { method: "POST", body });
-      }
+      const result = editingSkill
+        ? await api<{ removedAssignments?: number }>(`/api/skills/${encodeURIComponent(editingSkill.id)}`, { method: "PATCH", body })
+        : await api<{ removedAssignments?: number }>("/api/skills", { method: "POST", body });
+      setRemovedOnSave(result?.removedAssignments ?? 0);
       closeSkillModal();
       reload();
     } catch (failure) {
@@ -116,6 +116,8 @@ export function SkillsPage() {
           </form>
         </Modal>
       ) : null}
+      {removedOnSave + (data?.removedAssignments ?? 0) > 0 &&
+        <p role="status">Removed {removedOnSave + (data?.removedAssignments ?? 0)} assignments to deleted keys or teams.</p>}
       {loadError ? <ResourceError error={loadError} retry={reload} /> : loading ? <EmptyState text="Loading skills" /> : (
         <table>
           <thead><tr><th>Name</th><th>Status</th><th>Keys</th><th>Teams</th><th>Description</th><th></th></tr></thead>

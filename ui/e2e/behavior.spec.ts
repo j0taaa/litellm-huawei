@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 
 async function login(page: Page, username: string, password: string) {
@@ -69,10 +70,10 @@ test("admin responsive navigation, keyboard modal, legacy key cleanup and logout
 });
 
 test("internal user changes a forced password and sees scoped navigation", async ({ page, request }, testInfo) => {
-  const password = process.env.UI_TEST_PASSWORD;
+  const password = `Temporary4!${randomBytes(16).toString("hex")}`;
   const proxy = process.env.PROXY_TEST_URL;
   const master = process.env.TEST_MASTER;
-  test.skip(!password || !proxy || !master, "Set the isolated LiteLLM test environment");
+  test.skip(!proxy || !master, "Set the isolated LiteLLM test environment");
   const id = `browser-internal-${testInfo.project.name}-${Date.now()}`;
   const email = `${id}@example.test`;
   const headers = { authorization: `Bearer ${master}` };
@@ -86,7 +87,7 @@ test("internal user changes a forced password and sees scoped navigation", async
     await page.goto("/stats");
     await login(page, email, password!);
     await expect(page.getByRole("heading", { name: "Change password" })).toBeVisible();
-    const next = `Changed-${password}1!`;
+    const next = `Changed7!${randomBytes(16).toString("hex")}`;
     await page.getByLabel("Current password").fill(password!);
     await page.getByLabel("New password").fill(next);
     await page.getByRole("button", { name: "Change password" }).click();

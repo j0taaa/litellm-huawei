@@ -36,7 +36,8 @@ def test_trigger_mode_ignores_prompt_without_trigger(monkeypatch):
     assert result["metadata"]["huawei_web_search"]["reason"] == "trigger_not_present"
 
 
-def test_trigger_mode_appends_results_and_removes_trigger(monkeypatch):
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+def test_trigger_mode_appends_results_and_removes_trigger(monkeypatch, bucket):
     async def plan(**kwargs):
         assert kwargs["planner_model"] == "glm-5.1"
         assert kwargs["api_key"] == "sk-user-key"
@@ -48,7 +49,7 @@ def test_trigger_mode_appends_results_and_removes_trigger(monkeypatch):
 
     monkeypatch.setattr(web_search, "_plan_search", plan)
     monkeypatch.setattr(web_search, "_run_search", search)
-    data = {"model": "glm-5.1", "messages": [{"role": "user", "content": "[SEARCH] latest Huawei MaaS models"}]}
+    data = {"model": "glm-5.1", bucket: {}, "messages": [{"role": "user", "content": "[SEARCH] latest Huawei MaaS models"}]}
 
     result = run(apply_web_search(data, team_metadata=None, key_metadata=config(), api_key="sk-user-key"))
 
@@ -56,8 +57,8 @@ def test_trigger_mode_appends_results_and_removes_trigger(monkeypatch):
     assert "[SEARCH]" not in content
     assert "Web search context:" in content
     assert "GLM-5.1 is available." in content
-    assert result["metadata"]["huawei_web_search"]["searched"] is True
-    assert result["metadata"]["huawei_web_search"]["queries"] == ["Huawei MaaS latest models"]
+    assert result[bucket]["huawei_web_search"]["searched"] is True
+    assert result[bucket]["huawei_web_search"]["queries"] == ["Huawei MaaS latest models"]
 
 
 def test_automatic_mode_skips_when_planner_says_no(monkeypatch):

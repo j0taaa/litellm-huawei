@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.request
 from dataclasses import dataclass
@@ -38,7 +39,7 @@ def validate_catalog(catalog: dict[str, Any]) -> None:
         raise ValueError("catalog service must be MaaS")
 
     endpoints = catalog.get("endpoints")
-    if not isinstance(endpoints, dict) or not endpoints.get("openaiCompatible"):
+    if not isinstance(endpoints, dict) or not isinstance(endpoints.get("openaiCompatible"), str) or not endpoints["openaiCompatible"]:
         raise ValueError("catalog must include endpoints.openaiCompatible")
 
     models = catalog.get("models")
@@ -54,26 +55,32 @@ def validate_catalog(catalog: dict[str, Any]) -> None:
 
         _require_str(model, "name", f"models[{index}]")
         pricing = _require_dict(model, "pricing", f"models[{index}]")
-        _validate_ranges(pricing.get("input"), f"{model_id}.pricing.input")
-        _validate_ranges(pricing.get("output"), f"{model_id}.pricing.output")
-        if "cachedInput" in pricing:
-            _validate_ranges(pricing["cachedInput"], f"{model_id}.pricing.cachedInput")
-        if "offPeak" in pricing:
-            label = f"{model_id}.pricing.offPeak"
-            off_peak = _require_dict(pricing, "offPeak", f"{model_id}.pricing")
-            for field in ("input", "output", "cachedInput"):
-                _validate_ranges(off_peak.get(field), f"{label}.{field}")
-            start, end, offset = (off_peak.get(field) for field in ("startHour", "endHour", "utcOffsetHours"))
-            if type(start) is not int or type(end) is not int or not (0 <= start <= 23 and 0 <= end <= 23) or start == end:
-                raise ValueError(f"{label} must have distinct hours in the range 0–23")
-            if type(offset) is not int or not (-23 <= offset <= 23):
-                raise ValueError(f"{label}.utcOffsetHours must be an integer in the range -23–23")
+        validate_pricing(pricing, model_id)
 
         limits = _require_dict(model, "limits", f"models[{index}]")
         for key in ("contextWindowTokens", "maxInputTokens", "maxOutputTokens"):
             value = limits.get(key)
-            if not isinstance(value, int) or value <= 0:
+            if not _is_integer(value) or value <= 0:
                 raise ValueError(f"{model_id}.limits.{key} must be a positive integer")
+
+
+def validate_pricing(pricing: dict[str, Any], model_id: str) -> None:
+    if not isinstance(pricing, dict):
+        raise ValueError(f"{model_id}.pricing must be an object")
+    _validate_ranges(pricing.get("input"), f"{model_id}.pricing.input")
+    _validate_ranges(pricing.get("output"), f"{model_id}.pricing.output")
+    if "cachedInput" in pricing:
+        _validate_ranges(pricing["cachedInput"], f"{model_id}.pricing.cachedInput")
+    if "offPeak" in pricing:
+        label = f"{model_id}.pricing.offPeak"
+        off_peak = _require_dict(pricing, "offPeak", f"{model_id}.pricing")
+        for field in ("input", "output", "cachedInput"):
+            _validate_ranges(off_peak.get(field), f"{label}.{field}")
+        start, end, offset = (off_peak.get(field) for field in ("startHour", "endHour", "utcOffsetHours"))
+        if not _is_integer(start) or not _is_integer(end) or not (0 <= start <= 23 and 0 <= end <= 23) or start == end:
+            raise ValueError(f"{label} must have distinct hours in the range 0–23")
+        if not _is_integer(offset) or not (-23 <= offset <= 23):
+            raise ValueError(f"{label}.utcOffsetHours must be an integer in the range -23–23")
 
 
 def openai_base_url(catalog: dict[str, Any]) -> str:
@@ -92,15 +99,15 @@ def _validate_ranges(ranges: Any, label: str) -> None:
         start = price_range.get("start")
         end = price_range.get("end")
         price = price_range.get("tokenPriceUsdPerMillion")
-        if not isinstance(start, int) or start < 0:
+        if not _is_integer(start) or start < 0:
             raise ValueError(f"{label}[{index}].start must be a non-negative integer")
-        if not isinstance(end, int) or end < start:
+        if not _is_integer(end) or end < start:
             raise ValueError(f"{label}[{index}].end must be an integer >= start")
         if start < expected_start:
             raise ValueError(f"{label}[{index}] overlaps the previous range")
         if start > expected_start:
             raise ValueError(f"{label}[{index}] leaves a gap after the previous range")
-        if not isinstance(price, (int, float)) or price <= 0:
+        if type(price) not in (int, float) or not math.isfinite(price) or price <= 0:
             raise ValueError(f"{label}[{index}].tokenPriceUsdPerMillion must be positive")
         expected_start = end + 1
 
@@ -112,8 +119,12 @@ def _require_dict(value: dict[str, Any], key: str, label: str) -> dict[str, Any]
     return result
 
 
+def _is_integer(value: Any) -> bool:
+    return type(value) is int or (type(value) is float and value.is_integer())
+
+
 def _require_str(value: dict[str, Any], key: str, label: str) -> str:
-    result = value.get(key)
+    result = value.get(key) if isinstance(value, dict) else None
     if not isinstance(result, str) or not result:
         raise ValueError(f"{label}.{key} must be a non-empty string")
     return result

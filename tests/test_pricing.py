@@ -37,3 +37,24 @@ def test_tiered_cost_uses_higher_price_starting_at_token_32001():
 def test_range_cost_extends_last_range_for_unexpected_large_usage():
     ranges = [{"start": 0, "end": 9, "tokenPriceUsdPerMillion": 2.0}]
     assert range_cost_usd(12, ranges) == pytest.approx(12 * 2.0 / 1_000_000)
+
+
+def test_naive_pricing_time_is_utc_even_with_a_host_timezone(monkeypatch):
+    import time
+    from datetime import datetime, timezone
+
+    rates = [{"start": 0, "end": 100, "tokenPriceUsdPerMillion": 1}]
+    discounted = [{**rates[0], "tokenPriceUsdPerMillion": 0.5}]
+    model = {"pricing": {"input": rates, "output": rates, "cachedInput": rates, "offPeak": {
+        "input": discounted, "output": discounted, "cachedInput": discounted,
+        "startHour": 21, "endHour": 8, "utcOffsetHours": 8,
+    }}}
+    with monkeypatch.context() as environment:
+        environment.setenv("TZ", "Pacific/Honolulu")
+        time.tzset()
+        try:
+            utc = datetime(2026, 1, 1, 13, tzinfo=timezone.utc)
+            assert model_cost_usd(model, 100, 0, at=utc.replace(tzinfo=None)) == model_cost_usd(model, 100, 0, at=utc)
+        finally:
+            environment.undo()
+            time.tzset()

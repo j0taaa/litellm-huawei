@@ -11,7 +11,6 @@ import uuid
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from secrets import token_bytes
 from typing import Any
 
 from fastapi import HTTPException
@@ -19,7 +18,8 @@ from litellm.integrations.custom_logger import CustomLogger
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from huawei_proxy_transport import authenticated_bearer, is_internal_helper
+import huawei_proxy_transport
+from huawei_proxy_transport import authenticated_bearer, is_internal_helper, proxy_metadata, proxy_secret, strip_reserved_metadata
 from huawei_litellm.pricing import find_model, model_cost_usd
 from huawei_litellm.image_support import DEFAULT_EXTRACTION_PROMPT, ImageSupportConfig, ImageSupportError, apply_image_support, image_support_config_from_row
 from huawei_litellm.prompt_policies import PromptPolicyBlocked, apply_prompt_policies, apply_helper_text_policies
@@ -30,7 +30,7 @@ from huawei_litellm.web_search import WebSearchError, apply_web_search
 
 
 logger = logging.getLogger(__name__)
-_RESERVATION_SECRET = token_bytes(32)
+_RESERVATION_SECRET = proxy_secret("token-reservation")
 
 
 class HuaweiMaaSCostLogger(CustomLogger):
@@ -66,8 +66,9 @@ class HuaweiMaaSCostLogger(CustomLogger):
 
         if not is_internal_helper():
             try:
-                data = apply_prompt_policies(data, auth_metadata).data
+                data = apply_prompt_policies(data, auth_metadata, stage="inspect").data
                 data = await self._augment_request(data, team_metadata, auth_metadata, user_api_key_dict)
+                data = apply_prompt_policies(data, auth_metadata, stage="append").data
             except PromptPolicyBlocked as exc:
                 raise HTTPException(
                     status_code=403,
@@ -128,12 +129,10 @@ class HuaweiMaaSCostLogger(CustomLogger):
             await self._settle_reservations(reservations)
             raise
 
-        bucket = "litellm_metadata" if isinstance(data.get("litellm_metadata"), dict) else "metadata"
-        metadata = data.get(bucket) if isinstance(data.get(bucket), dict) else {}
+        metadata = proxy_metadata(data)
         metadata["huawei_token_budget_reservations"] = reservations
         if len(reservations) == 1:
             metadata["huawei_token_budget_reservation"] = reservations[0]
-        data[bucket] = metadata
         return data
 
     async def _augment_request(self, data, team_metadata, auth_metadata, auth):
@@ -228,6 +227,11 @@ class HuaweiMaaSCostLogger(CustomLogger):
         if model_id:
             self._set_huawei_response_cost(model_id, response, at=_request_started_at(data))
         return response
+
+    def price_stream_response(self, response, details, start_time):
+        model = _configured_model(details)
+        if model and hasattr(response, "_hidden_params"):
+            self._set_huawei_response_cost(model, response, at=_request_started_at(details) or start_time)
 
     def _load_catalog(self) -> dict[str, Any]:
         stat = self.catalog_path.stat()
@@ -511,10 +515,13 @@ def _configured_model(kwargs: dict[str, Any]) -> str | None:
     model = kwargs.get("model")
     if isinstance(model, str) and model.startswith("openai/"):
         return model.removeprefix("openai/")
-    metadata = kwargs.get("litellm_params", {}).get("metadata", {})
-    model_info = metadata.get("model_info", {}) if isinstance(metadata, dict) else {}
-    key = model_info.get("key") if isinstance(model_info, dict) else None
-    return key if isinstance(key, str) else None
+    params = kwargs.get("litellm_params") or kwargs
+    for bucket in ("metadata", "litellm_metadata"):
+        metadata = params.get(bucket)
+        model_info = metadata.get("model_info") if isinstance(metadata, dict) else None
+        if isinstance(model_info, dict) and isinstance(model_info.get("key"), str):
+            return model_info["key"]
+    return None
 
 
 def _request_model_id(data: dict[str, Any]) -> str | None:
@@ -619,22 +626,12 @@ def _auth_value(user_api_key_dict: Any, field: str) -> Any:
 
 
 def _strip_reserved_metadata(data: dict) -> None:
-    def clean(bucket):
-        if not isinstance(bucket, dict):
-            return
-        for key in list(bucket):
-            if isinstance(key, str) and key.lower().startswith("huawei_"):
-                del bucket[key]
-        spend_metadata = bucket.get("spend_logs_metadata")
-        if isinstance(spend_metadata, dict):
-            clean(spend_metadata)
-
     request = data.get("proxy_server_request")
     snapshot = request.get("body") if isinstance(request, dict) else None
     for container in (data, snapshot):
         if isinstance(container, dict):
             for field in ("metadata", "litellm_metadata"):
-                clean(container.get(field))
+                strip_reserved_metadata(container.get(field))
 
 
 def _reservation_signature(reservation: dict) -> str:
@@ -731,3 +728,4 @@ def _json_object(value: Any) -> dict[str, Any] | None:
 
 
 proxy_handler_instance = HuaweiMaaSCostLogger()
+huawei_proxy_transport.stream_pricer = proxy_handler_instance.price_stream_response
