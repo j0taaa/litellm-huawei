@@ -253,10 +253,11 @@ td:has(.row-actions) {
 .legend-row { display: grid; grid-template-columns: 10px 1fr auto; align-items: center; gap: 8px; font-size: 13px; }
 .legend-row strong { color: #20302b; }
 .legend-dot { width: 9px; height: 9px; border-radius: 999px; }
-.bar-chart { display: grid; gap: 10px; }
-.chart-bar-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; align-items: center; gap: 10px; font-size: 13px; }
+.bar-chart { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) max-content; gap: 10px; font-size: 13px; }
+.bar-chart > .muted { grid-column: 1 / -1; }
+.chart-bar-row { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
 .chart-bar-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #20302b; }
-.chart-bar-row strong { text-align: right; color: #20302b; }
+.chart-bar-row strong { text-align: right; font-variant-numeric: tabular-nums; color: #20302b; }
 .chart-bar-track { height: 10px; background: #edf2f0; border-radius: 999px; overflow: hidden; }
 .chart-bar-fill { height: 100%; border-radius: 999px; }
 .panel.green { border-top: 3px solid var(--green); }

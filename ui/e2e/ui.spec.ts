@@ -719,6 +719,7 @@ test("manages LiteLLM search tools", async ({ page }) => {
 });
 
 test("opens key and team stats from stats breakdown with paginated logs", async ({ page }) => {
+  if (page.viewportSize()!.width < 920) await page.setViewportSize({ width: 390, height: 844 });
   const recent = Array.from({ length: 12 }, (_, index) => ({
     startTime: `2026-06-12T18:${String(index).padStart(2, "0")}:00Z`,
     model: "glm-5.1",
@@ -727,9 +728,9 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
     spend: 0.1
   }));
   const summary = {
-    totals: { spend: 1.2, requests: 12, keys: 2, teams: 2, models: 1 },
-    byModel: [{ id: "glm-5.1", name: "glm-5.1", spend: 0.04559964, requests: 12 }],
-    byKey: [{ id: "key-a", name: "Production app", spend: 0.6, requests: 6 }, { id: "key-b", name: "Batch jobs", spend: 0.6, requests: 6 }],
+    totals: { spend: 12.6, requests: 17, keys: 2, teams: 2, models: 2 },
+    byModel: [{ id: "glm-5.1", name: "glm-5.1", spend: 0.04559964, requests: 12 }, { id: "deepseek-v4-flash", name: "deepseek-v4-flash", spend: 0, requests: 5 }],
+    byKey: [{ id: "key-a", name: "Production app", spend: 12, requests: 12 }, { id: "key-b", name: "Batch jobs", spend: 0.6, requests: 5 }],
     byTeam: [{ id: "team-a", name: "team-a", spend: 0.6, requests: 6 }, { id: "team-b", name: "team-b", spend: 0.6, requests: 6 }],
     timeSeries: [
       { label: "06-11", start: "2026-06-11T00:00:00.000Z", spend: 0.4, requests: 4, prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
@@ -777,8 +778,18 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
     expect(sidebar?.height).toBe(page.viewportSize()!.height);
   }
   await expect(page.getByRole("img", { name: "Spend by model %" })).toBeVisible();
-  await expect(page.getByRole("img", { name: "Spend by key" })).toBeVisible();
-  await expect(page.getByRole("img", { name: "Requests by model" })).toBeVisible();
+  for (const name of ["Spend by key", "Requests by model"]) {
+    const chart = page.getByRole("img", { name });
+    await expect(chart).toBeVisible();
+    const tracks = chart.locator(".chart-bar-track");
+    await expect(tracks).toHaveCount(2);
+    const edges = await tracks.evaluateAll((elements) => elements.map((element) => {
+      const { left, right } = element.getBoundingClientRect();
+      return { left, right };
+    }));
+    expect(edges[0].right).toBeGreaterThan(edges[0].left);
+    expect(edges[1], name).toEqual(edges[0]);
+  }
   await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/export\.csv\?[^"]*timeframe=/);
   await page.getByRole("link", { name: "Download CSV" }).click();
   await expect(page.getByRole("alert")).toContainText("50,000 requests");
