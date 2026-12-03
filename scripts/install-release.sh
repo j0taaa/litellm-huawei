@@ -1,224 +1,305 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env bash
+set -euo pipefail
 umask 077
 
-INSTALL_DIR="${INSTALL_DIR:-huawei-litellm-ui}"
-BASE_URL="${BASE_URL:-https://raw.githubusercontent.com/j0taaa/litellm-huawei/main}"
+install_dir=/opt/litellm-huawei
+base_url=${BASE_URL:-https://raw.githubusercontent.com/j0taaa/litellm-huawei/main}
+domain=
+email=
+upgrade=false
+test_model=false
+non_interactive=false
+download_dir=
 
-is_interactive() {
-  ( : </dev/tty ) >/dev/null 2>&1 && ( : >/dev/tty ) >/dev/null 2>&1
+usage() {
+  cat <<'HELP'
+Usage: install-release.sh [--upgrade] [--test-model] [--non-interactive]
+                          [--domain DOMAIN --email EMAIL] [--install-dir PATH]
+
+Set HUAWEI_MAAS_API_KEY_FILE and ADMIN_PASSWORD_FILE to paths to private
+files for automation, or supply HUAWEI_MAAS_API_KEY and ADMIN_PASSWORD
+in the environment. Existing installations use their saved credentials.
+HELP
 }
 
-random_secret() {
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 24
-  else
-    od -An -N24 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'
-  fi
-}
-
-prompt() {
-  prompt_label="$1"
-  default_value="${2:-}"
-
-  if ! is_interactive; then
-    printf '%s' "$default_value"
-    return
-  fi
-
-  if [ -n "$default_value" ]; then
-    printf '%s [%s]: ' "$prompt_label" "$default_value" >/dev/tty
-  else
-    printf '%s: ' "$prompt_label" >/dev/tty
-  fi
-
-  IFS= read -r reply </dev/tty || reply=""
-  if [ -n "$reply" ]; then
-    printf '%s' "$reply"
-  else
-    printf '%s' "$default_value"
-  fi
-}
-
-prompt_secret() {
-  prompt_label="$1"
-  default_value="${2:-}"
-
-  if ! is_interactive; then
-    printf '%s' "$default_value"
-    return
-  fi
-
-  if [ -n "$default_value" ]; then
-    printf '%s [generated, press Enter to use it]: ' "$prompt_label" >/dev/tty
-  else
-    printf '%s: ' "$prompt_label" >/dev/tty
-  fi
-
-  old_stty="$(stty -g </dev/tty)" || return 1
-  trap 'stty "$old_stty" </dev/tty; exit 1' HUP INT TERM
-  stty -echo </dev/tty || return 1
-  IFS= read -r reply </dev/tty || reply=""
-  stty "$old_stty" </dev/tty
-  trap - HUP INT TERM
-  printf '\n' >/dev/tty
-
-  if [ -n "$reply" ]; then
-    printf '%s' "$reply"
-  else
-    printf '%s' "$default_value"
-  fi
-}
-
-prompt_required_secret() {
-  prompt_label="$1"
-
-  min_length="$2"
-
-  while true; do
-    value="$(prompt_secret "$prompt_label")" || return 1
-    if [ "${#value}" -ge "$min_length" ]; then
-      printf '%s' "$value"
-      return
-    fi
-    if ! is_interactive; then
-      printf '%s' "$value"
-      return
-    fi
-    printf '%s must be at least %s characters.\n' "$prompt_label" "$min_length" >/dev/tty
-  done
-}
-
-require_value() {
-  value="$1"
-  message="$2"
-
-  if [ -n "$value" ]; then
-    return
-  fi
-
-  printf '%s\n' "$message" >&2
+die() {
+  printf '%s\n' "$*" >&2
   exit 1
 }
 
-# Docker Compose expands dollar signs inside double-quoted .env values.
-compose_quote() {
-  escaped="$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/$$/g')"
-  printf '"%s"' "$escaped"
-}
+while (( $# )); do
+  case "$1" in
+    --upgrade) upgrade=true; shift ;;
+    --test-model) test_model=true; shift ;;
+    --non-interactive) non_interactive=true; shift ;;
+    --domain|--email|--install-dir)
+      [[ ${2:-} && $2 != --* ]] || die "$1 requires a value."
+      case "$1" in
+        --domain) domain=$2 ;;
+        --email) email=$2 ;;
+        --install-dir) install_dir=$2 ;;
+      esac
+      shift 2
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "Unknown argument $1. See --help." ;;
+  esac
+done
 
-write_env_file() {
-  maas_key="${HUAWEI_MAAS_API_KEY:-}"
-  master_key="${LITELLM_MASTER_KEY:-}"
-  salt_key="${LITELLM_SALT_KEY:-}"
-  postgres_password="${POSTGRES_PASSWORD:-}"
-  ui_session_secret="${UI_SESSION_SECRET:-}"
-  ui_password="${UI_PASSWORD:-}"
-  host_bind="${HOST_BIND:-127.0.0.1}"
-  host_port="${HOST_PORT:-4000}"
-  ui_port="${UI_PORT:-3002}"
-  ui_body_limit_mb="${UI_BODY_LIMIT_MB:-25}"
-  catalog_url="${CATALOG_URL:-https://catalog.hwctools.site/models}"
-  litellm_log="${LITELLM_LOG:-INFO}"
-  postgres_db="${POSTGRES_DB:-litellm}"
-  postgres_user="${POSTGRES_USER:-litellm}"
-  ui_secure_cookies="${UI_SECURE_COOKIES:-false}"
-  image_tag="${IMAGE_TAG:-}"
+[[ $EUID == 0 ]] || die 'Run the installer with sudo or as root.'
+# shellcheck source=/dev/null
+. /etc/os-release
+[[ $ID == ubuntu && ( $VERSION_ID == 22.04 || $VERSION_ID == 24.04 ) ]] ||
+  die 'This installer supports Ubuntu 22.04 and 24.04 LTS.'
+[[ $(dpkg --print-architecture) == amd64 ]] || die 'The release images require x86_64 (amd64).'
 
-  if [ -z "$maas_key" ]; then
-    maas_key="$(prompt_required_secret "Huawei MaaS API key" 1)"
-  fi
-  require_value "$maas_key" "HUAWEI_MAAS_API_KEY is required. Re-run in a terminal or set it before running the installer."
-
-  if [ -z "$master_key" ]; then
-    master_key="$(prompt_secret "LiteLLM master key" "sk-$(random_secret)")"
-  fi
-
-  if [ -z "$salt_key" ]; then
-    salt_key="$(prompt_secret "LiteLLM salt key" "sk-$(random_secret)")"
-  fi
-
-  if [ -z "$postgres_password" ]; then
-    postgres_password="$(prompt_secret "Postgres password" "$(random_secret)")"
-  fi
-
-  if [ -z "$ui_session_secret" ]; then
-    ui_session_secret="$(random_secret)"
-  fi
-
-  if [ -z "$ui_password" ]; then
-    ui_password="$(prompt_required_secret "Dashboard admin password" 12)"
-  fi
-  if [ "${#ui_password}" -lt 12 ] || printf '%s' "$ui_password" | LC_ALL=C grep -q '[[:cntrl:]]' ||
-    [ "$(printf '%s' "$ui_password" | wc -l)" -ne 0 ]; then
-    printf '%s\n' 'Set UI_PASSWORD to a password of at least 12 characters on a single line, or re-run in a terminal.' >&2
-    exit 1
-  fi
-
-  host_port="$(prompt "LiteLLM API host port" "$host_port")"
-  ui_port="$(prompt "Huawei LiteLLM UI host port" "$ui_port")"
-  ui_body_limit_mb="$(prompt "Huawei LiteLLM UI request body limit in MB" "$ui_body_limit_mb")"
-  catalog_url="$(prompt "Huawei MaaS catalog URL" "$catalog_url")"
-  litellm_log="$(prompt "LiteLLM log level" "$litellm_log")"
-  postgres_db="$(prompt "Postgres database name" "$postgres_db")"
-  postgres_user="$(prompt "Postgres username" "$postgres_user")"
-  ui_secure_cookies="$(prompt "Use secure UI cookies" "$ui_secure_cookies")"
-  image_tag="$(prompt "Container image tag" "${image_tag:-latest}")"
-
-  cat > .env <<EOF
-HUAWEI_MAAS_API_KEY=$(compose_quote "$maas_key")
-LITELLM_MASTER_KEY=$(compose_quote "$master_key")
-LITELLM_SALT_KEY=$(compose_quote "$salt_key")
-POSTGRES_PASSWORD=$(compose_quote "$postgres_password")
-
-UI_SESSION_SECRET=$(compose_quote "$ui_session_secret")
-UI_PASSWORD=$(compose_quote "$ui_password")
-
-HOST_BIND=$host_bind
-HOST_PORT=$host_port
-UI_PORT=$ui_port
-UI_BODY_LIMIT_MB=$ui_body_limit_mb
-CATALOG_URL=$catalog_url
-LITELLM_LOG=$litellm_log
-POSTGRES_DB=$postgres_db
-POSTGRES_USER=$postgres_user
-UI_SECURE_COOKIES=$ui_secure_cookies
-EOF
-
-  if [ -n "$image_tag" ]; then
-    printf '\nIMAGE_TAG=%s\n' "$image_tag" >> .env
-  fi
-
-  ENV_HOST_PORT="$host_port"
-  ENV_UI_PORT="$ui_port"
-}
-
-mkdir -p "$INSTALL_DIR"
-cd "$INSTALL_DIR"
-
-curl -fsSLo docker-compose.yml "$BASE_URL/docker-compose.release.yml"
-
-if [ ! -f .env ]; then
-  write_env_file
-  env_message="A new .env file was created from your answers."
-else
-  env_message=".env already exists, so it was left unchanged."
-  ENV_HOST_PORT="${HOST_PORT:-4000}"
-  ENV_UI_PORT="${UI_PORT:-3002}"
+if [[ $domain || $email ]]; then
+  dns_label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+  [[ ${#domain} -le 250 && $domain =~ ^($dns_label\.)+$dns_label$ && $domain =~ [a-zA-Z] ]] ||
+    die 'Use a fully qualified DNS hostname with --domain.'
+  [[ $email =~ ^[a-zA-Z0-9_.%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$ ]] ||
+    die 'Provide a certificate contact address with --email.'
+  domain=${domain,,}
 fi
 
-cat <<'EOF'
-Huawei LiteLLM UI files were downloaded.
-EOF
+vm_address=
+if command -v ip >/dev/null; then
+  vm_address=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '
+    { for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }
+  ') || vm_address=
+fi
+if [[ ! $vm_address ]]; then
+  read -ra addresses <<<"$(hostname -I)"
+  if (( ${#addresses[@]} == 1 )); then
+    vm_address=${addresses[0]}
+  fi
+fi
+maas_key_file=${HUAWEI_MAAS_API_KEY_FILE:-}
+password_file=${ADMIN_PASSWORD_FILE:-}
+if [[ $maas_key_file && $maas_key_file != /* ]]; then
+  maas_key_file=$PWD/$maas_key_file
+fi
+if [[ $password_file && $password_file != /* ]]; then
+  password_file=$PWD/$password_file
+fi
 
-printf '%s\n\n' "$env_message"
+[[ $install_dir != / && ! -L $install_dir ]] || die 'Use a dedicated install directory.'
+mkdir -p -- "$install_dir"
+cd -P -- "$install_dir"
+install_dir=$PWD
+[[ $install_dir != / && -O . && ! -L .env && ! -L .install.lock ]] || die 'Use a root-owned install directory and regular files.'
+[[ ! -e .env || -f .env ]] || die 'Expected .env to be a regular file.'
+if (( 8#$(stat -c '%a' .) & 022 )); then
+  die 'The install directory must be writable only by root.'
+fi
+exec 9>.install.lock
+flock -n 9 || die 'Another installer is running in this directory.'
 
-cat <<'EOF'
-Next step:
+if [[ -f .env ]]; then
+  chmod 0600 .env
+  [[ ! $domain ]] || die 'This installation already exists. Re-run without --domain and --email to retain its settings.'
+elif $upgrade; then
+  die "No installation found in $install_dir."
+fi
 
-   docker compose up -d
+cleanup() {
+  if [[ $download_dir ]]; then
+    rm -rf -- "$download_dir"
+  fi
+}
+trap cleanup EXIT
 
-EOF
+engine() {
+  env -i PATH="$PATH" HOME=/root docker --host unix:///var/run/docker.sock "$@"
+}
 
-printf 'LiteLLM API: http://localhost:%s\n' "$ENV_HOST_PORT"
-printf 'Huawei LiteLLM UI: http://localhost:%s\n' "$ENV_UI_PORT"
+compose() {
+  engine compose --ansi never "$@"
+}
+
+apt_install() {
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
+}
+
+install_docker() {
+  if ! command -v docker >/dev/null || ! engine compose version >/dev/null 2>&1; then
+    printf '%s\n' 'Installing Docker Engine and Compose from the Docker apt repository.'
+    apt-get update
+    apt_install ca-certificates curl
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL --retry 3 -o /etc/apt/keyrings/docker.asc https://download.docker.com/linux/ubuntu/gpg
+    chmod 0644 /etc/apt/keyrings/docker.asc
+    cat >/etc/apt/sources.list.d/docker.sources <<APT
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: $VERSION_CODENAME
+Components: stable
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/docker.asc
+APT
+    apt-get update
+    apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  fi
+
+  if [[ -d /run/systemd/system ]]; then
+    systemctl enable --now docker
+  elif ! engine info >/dev/null 2>&1; then
+    service docker start
+  fi
+  engine info >/dev/null
+}
+
+read_secret() {
+  local label=$1 value=$2 file=$3
+  if [[ $file ]]; then
+    [[ -r $file ]] || die "Cannot read $label file."
+    value=$(<"$file")
+  elif [[ ! $value ]]; then
+    if "$non_interactive" || ! ( : </dev/tty ) 2>/dev/null; then
+      die "Supply $label via a private file or environment variable."
+    fi
+    IFS= read -rs -p "$label: " value </dev/tty || die "Could not read $label."
+    printf '\n' >/dev/tty
+  fi
+  [[ $value && ! $value =~ [[:cntrl:]] ]] || die "$label must be a nonempty single line."
+  printf '%s' "$value"
+}
+
+# Protect literal dollar signs, backslashes, and quotes in Compose dotenv.
+env_quote() {
+  local value=$1
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//\$/\$\$}
+  printf '"%s"' "$value"
+}
+
+random_secret() {
+  od -An -N32 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+if [[ ! -f .env ]]; then
+  maas_key=$(read_secret 'Huawei MaaS API key' "${HUAWEI_MAAS_API_KEY:-}" "$maas_key_file")
+  admin_password=$(read_secret 'Dashboard admin password' "${ADMIN_PASSWORD:-${UI_PASSWORD:-}}" "$password_file")
+  [[ ${#admin_password} -ge 12 ]] || die 'The dashboard password must be at least 12 characters.'
+  if [[ ! ${ADMIN_PASSWORD_FILE:-${ADMIN_PASSWORD:-${UI_PASSWORD:-}}} ]]; then
+    confirm=$(read_secret 'Confirm admin password' '' '')
+    [[ $admin_password == "$confirm" ]] || die 'Passwords do not match. Run the installer again.'
+    unset confirm
+  fi
+fi
+
+install_docker
+download_dir=$(mktemp -d .install.XXXXXXXX)
+if [[ ! -f docker-compose.yml ]] || $upgrade; then
+  curl -fsSL --retry 3 -o "$download_dir/docker-compose.yml" "$base_url/docker-compose.release.yml"
+fi
+if [[ $domain ]] || { "$upgrade" && grep -q "^HTTPS_DOMAIN=" .env; }; then
+  curl -fsSL --retry 3 -o "$download_dir/docker-compose.override.yml" "$base_url/docker-compose.https.yml"
+  curl -fsSL --retry 3 -o "$download_dir/Caddyfile" "$base_url/Caddyfile"
+fi
+
+if [[ ! -f .env ]]; then
+  cat >"$download_dir/.env" <<CONFIG
+HUAWEI_MAAS_API_KEY=$(env_quote "$maas_key")
+UI_PASSWORD=$(env_quote "$admin_password")
+LITELLM_MASTER_KEY=sk-$(random_secret)
+LITELLM_SALT_KEY=sk-$(random_secret)
+POSTGRES_PASSWORD=$(random_secret)
+UI_SESSION_SECRET=$(random_secret)
+CONFIG
+  if [[ $domain ]]; then
+    printf 'HTTPS_DOMAIN=%s\nHTTPS_EMAIL=%s\n' "$domain" "$email" >>"$download_dir/.env"
+  fi
+fi
+
+for file in docker-compose.yml docker-compose.override.yml Caddyfile; do
+  if [[ -f $download_dir/$file ]]; then
+    mv -- "$download_dir/$file" "$file"
+  fi
+done
+if [[ -f $download_dir/.env ]]; then
+  mv -- "$download_dir/.env" .env
+  unset maas_key admin_password
+fi
+
+pull_policy=missing
+if $upgrade; then
+  pull_policy=always
+fi
+printf '%s\n' 'Checking release images.'
+for attempt in 1 2 3; do
+  if compose --parallel 2 pull --quiet --policy "$pull_policy"; then
+    break
+  fi
+  (( attempt < 3 )) || die 'Image download failed. Re-run the installer to retry.'
+  sleep 3
+done
+
+if ! compose up -d --no-build --pull never --wait --wait-timeout 420 ||
+   ! compose wait model-seed; then
+  die "Startup failed. Inspect the services with sudo docker compose --project-directory '$install_dir' logs --tail=100"
+fi
+
+proxy_port=$(compose port litellm 4000)
+ui_port=$(compose port maas-ui 3001)
+curl -fsS --max-time 10 "http://$proxy_port/health/readiness" >/dev/null
+curl -fsS --max-time 10 "http://$ui_port/health" >/dev/null
+compose exec -T litellm python - "$test_model" <<'PY'
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+base_url = "http://127.0.0.1:4000"
+headers = {"Authorization": f"Bearer {os.environ['LITELLM_MASTER_KEY']}"}
+with urllib.request.urlopen(urllib.request.Request(f"{base_url}/v1/models", headers=headers), timeout=15) as response:
+    models = {model["id"] for model in json.load(response)["data"]}
+if not models:
+    sys.exit("No models returned by /v1/models.")
+
+print(f"LiteLLM and Better UI are healthy. Loaded {len(models)} models.", flush=True)
+if sys.argv[1] == "true":
+    if "glm-5.3" not in models:
+        print("Warning: glm-5.3 is missing from the model catalog.", file=sys.stderr)
+    else:
+        payload = json.dumps({
+            "model": "glm-5.3",
+            "messages": [{"role": "user", "content": "Reply with only the word OK."}],
+            "max_tokens": 128,
+        }).encode()
+        request = urllib.request.Request(
+            f"{base_url}/v1/chat/completions",
+            data=payload,
+            headers={**headers, "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                choices = json.load(response).get("choices")
+                if not choices:
+                    raise ValueError("No completion choices")
+            print("glm-5.3 returned a completion.")
+        except urllib.error.HTTPError as error:
+            if b"ModelArts.81004" in error.read():
+                print("Warning: ModelArts.81004. Enable glm-5.3 in your Huawei MaaS region.", file=sys.stderr)
+            else:
+                print(f"Warning: glm-5.3 returned HTTP {error.code}. Check your MaaS key and model access.", file=sys.stderr)
+        except (OSError, ValueError):
+            print("Warning: glm-5.3 did not return a completion. Check your MaaS key and model access.", file=sys.stderr)
+PY
+
+domain=$(sed -n 's/^HTTPS_DOMAIN=//p' .env)
+printf '\n'
+if [[ $domain ]]; then
+  printf 'Better UI: https://ui.%s\nLiteLLM admin UI: https://%s/ui/\nLiteLLM API: https://%s\n' "$domain" "$domain" "$domain"
+else
+  proxy_port=${proxy_port##*:}
+  ui_port=${ui_port##*:}
+  printf 'From your laptop, keep this SSH tunnel open (use your VM SSH address):\n'
+  printf '  ssh -L %s:localhost:%s -L %s:localhost:%s %s@%s\n' "$proxy_port" "$proxy_port" "$ui_port" "$ui_port" "${SUDO_USER:-user}" "${vm_address:-VM_IP}"
+  printf 'Better UI: http://localhost:%s\nLiteLLM admin UI: http://localhost:%s/ui/\nLiteLLM API: http://localhost:%s\n' "$ui_port" "$proxy_port" "$proxy_port"
+fi
+printf 'Username: %s\n' "$(compose exec -T litellm printenv UI_USERNAME </dev/null)"
+printf 'Credentials: %s/.env (root only)\n' "$install_dir"
+printf 'Read the API master key: sudo grep "^LITELLM_MASTER_KEY=" %q/.env\n' "$install_dir"

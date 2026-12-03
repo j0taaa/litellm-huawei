@@ -1,0 +1,52 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      HTTPS_DOMAIN: ${HTTPS_DOMAIN:?set HTTPS_DOMAIN in .env}
+      HTTPS_EMAIL: ${HTTPS_EMAIL:?set HTTPS_EMAIL in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      ingress:
+        ipv4_address: 172.31.242.2
+    restart: unless-stopped
+
+  config-sync:
+    environment:
+      TRUSTED_PROXY_RANGES: 172.31.242.2/32,172.31.242.3/32
+
+  litellm:
+    environment:
+      PROXY_BASE_URL: https://${HTTPS_DOMAIN:?set HTTPS_DOMAIN in .env}
+    networks:
+      default: {}
+      ingress:
+        aliases: [litellm.ingress]
+        ipv4_address: 172.31.242.4
+
+  maas-ui:
+    environment:
+      LITELLM_BASE_URL: http://litellm.ingress:4000
+      LITELLM_UI_URL: https://${HTTPS_DOMAIN:?set HTTPS_DOMAIN in .env}/ui/
+      UI_PUBLIC_ORIGIN: https://ui.${HTTPS_DOMAIN:?set HTTPS_DOMAIN in .env}
+      UI_SECURE_COOKIES: "true"
+      UI_TRUST_PROXY: 172.31.242.2/32
+    networks:
+      default: {}
+      ingress:
+        ipv4_address: 172.31.242.3
+
+networks:
+  ingress:
+    ipam:
+      config:
+        - subnet: 172.31.242.0/29
+
+volumes:
+  caddy_data:
+  caddy_config:

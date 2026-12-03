@@ -102,6 +102,8 @@ services:
     depends_on:
       litellm:
         condition: service_healthy
+      model-seed:
+        condition: service_completed_successfully
     ports:
       - "${HOST_BIND:-127.0.0.1}:${UI_PORT:-3002}:3001"
     environment:

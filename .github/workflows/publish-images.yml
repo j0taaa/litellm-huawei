@@ -47,10 +47,38 @@ jobs:
           npm test
           npm run build
 
+  installer:
+    name: Test release installer
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ShellCheck
+        run: shellcheck scripts/install-release.sh
+
+      - name: Install and smoke-test published images
+        shell: bash
+        run: |
+          install_dir="$RUNNER_TEMP/huawei-litellm"
+          # The installer checks the authenticated model list without a provider call.
+          python3 -m http.server 18782 --bind 127.0.0.1 >/tmp/huawei-install-http.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid"; sudo docker compose --project-directory "$install_dir" down --volumes' EXIT
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:18782/scripts/install-release.sh \
+            | sudo BASE_URL=http://127.0.0.1:18782 HUAWEI_MAAS_API_KEY=ci-placeholder \
+                ADMIN_PASSWORD=ci-placeholder-password bash -s -- --non-interactive --install-dir "$install_dir" \
+            | tee "$RUNNER_TEMP/installer-output.log"
+          grep -Fx "Credentials: $install_dir/.env (root only)" "$RUNNER_TEMP/installer-output.log"
+          test "$(sudo stat -c '%a' "$install_dir/.env")" = 600
+          secret_checksum=$(sudo sha256sum "$install_dir/.env")
+          curl -fsS http://127.0.0.1:18782/scripts/install-release.sh \
+            | sudo bash -s -- --non-interactive --install-dir "$install_dir"
+          test "$secret_checksum" = "$(sudo sha256sum "$install_dir/.env")"
+
   publish:
     name: Build and publish images
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, installer]
     steps:
       - name: Checkout
         uses: actions/checkout@v4

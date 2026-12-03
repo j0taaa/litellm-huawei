@@ -4,29 +4,101 @@ Self-hosted LiteLLM environment and simpler management UI for Huawei Cloud MaaS.
 
 ## Quick Start
 
-The [self-hosting tutorial](https://litellm.hwctools.site/) provides a source archive with LiteLLM v1.112.1. From a checkout, populate `.env` with your Huawei API key and independent API, encryption, database, and UI session secrets. Set the dashboard password before starting the stack:
+Create an x86_64 Ubuntu 22.04 or 24.04 LTS VM with SSH access, 2 vCPUs, at
+least 2 GiB of RAM and 10 GiB of free disk. Have a Huawei Cloud MaaS API key
+ready. If your Ubuntu image omits curl, install it with
+`sudo apt-get update && sudo apt-get install -y curl`.
+
+Run this on the VM:
 
 ```sh
-chmod 600 .env
-./scripts/set-admin-password.sh --prepare
-docker compose up -d --build
+curl -fsSL https://litellm.hwctools.site/install.sh | sudo bash
 ```
 
-Published containers use the image set built by GitHub Actions:
+To inspect the script first:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/j0taaa/litellm-huawei/main/scripts/install-release.sh | sh
-cd huawei-litellm-ui
-
-docker compose up -d
+curl -fsSLo install.sh https://litellm.hwctools.site/install.sh
+cat install.sh
+sudo bash install.sh
 ```
 
-The installer asks for the Huawei MaaS API key and creates `.env` for you. It generates secure defaults for the LiteLLM master key, LiteLLM salt key, Postgres password, and UI session secret unless you provide them. It asks for a dashboard password of at least 12 characters using hidden input. For non-interactive installation, supply `HUAWEI_MAAS_API_KEY` and `UI_PASSWORD` in the environment.
+Enter the MaaS API key and confirm a unique admin password of at least
+12 characters. The installer sets up Docker and Compose if needed,
+creates `/opt/litellm-huawei/.env` with mode `0600`, pulls the release
+images, waits for model seeding, and checks LiteLLM readiness, Better UI health,
+and the authenticated model list.
 
-LiteLLM will listen on `http://localhost:4000` by default. Huawei LiteLLM UI listens on `http://localhost:3002`.
+From your laptop, run the printed SSH command with your VM's SSH username
+and address, then keep the tunnel open:
 
 ```sh
-curl -H "Authorization: Bearer $LITELLM_MASTER_KEY" http://localhost:4000/v1/models
+ssh -L 4000:localhost:4000 -L 3002:localhost:3002 user@VM_IP
+```
+
+Open Better UI at <http://localhost:3002> or LiteLLM admin at
+<http://localhost:4000/ui/> and sign in as `admin`. Open **Models** to confirm
+the catalog loaded. The API base URL is `http://localhost:4000/v1`. Use the
+master key from the root-only `.env` file or create a virtual key in the UI.
+
+Use Better UI to test a model or re-run the installer with `--test-model` for
+an optional `glm-5.3` request. If you get `ModelArts.81004`, enable the model
+service in Huawei MaaS for your account and region.
+
+### Optional HTTPS
+
+Before the first install, point DNS for `litellm.example.com` and
+`ui.litellm.example.com` at the VM and allow inbound TCP 80 and 443 in its
+cloud firewall. Use a VM with those ports free. Caddy obtains certificates
+for both hostnames and redirects HTTP to HTTPS. Make sure the proxy network
+`172.31.242.0/29` is free on the VM.
+
+```sh
+curl -fsSL https://litellm.hwctools.site/install.sh | sudo bash -s -- \
+  --domain litellm.example.com --email you@example.com
+```
+
+Open <https://ui.litellm.example.com> for Better UI and
+<https://litellm.example.com/ui/> for LiteLLM admin. Use only your own
+hostnames and a valid contact email.
+
+### Automation and maintenance
+
+Create private files with one line each for the API key and admin password.
+Then run:
+
+```sh
+curl -fsSL https://litellm.hwctools.site/install.sh | sudo \
+  HUAWEI_MAAS_API_KEY_FILE=/root/maas-key ADMIN_PASSWORD_FILE=/root/admin-password \
+  bash -s -- --non-interactive
+```
+
+Automation that already passes secrets in the environment can use
+`HUAWEI_MAAS_API_KEY` and `ADMIN_PASSWORD` instead. Once installed, rerun the
+same installer to check or bring up services with the saved configuration.
+Use `--upgrade` to refresh the release configuration and images. Back up
+Postgres and the protected `.env` first. For installs in the old
+`huawei-litellm-ui` directory, pass `--install-dir /absolute/path/to/huawei-litellm-ui`
+on each run to retain the original configuration.
+
+```sh
+curl -fsSL https://litellm.hwctools.site/install.sh | sudo bash -s -- --upgrade
+sudo docker compose --project-directory /opt/litellm-huawei logs --tail=100
+```
+
+Use `sudo docker compose --project-directory /opt/litellm-huawei down` to
+remove containers while retaining data for a later restart. To permanently
+erase the database and generated state, add `--volumes` to `down`, then
+remove the install directory to erase local configuration and credentials.
+
+### Manual install
+
+For a source build or an existing LiteLLM deployment, use the corresponding
+steps in the [self-hosting tutorial](https://litellm.hwctools.site/).
+The Bash installer is also available directly from GitHub:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/j0taaa/litellm-huawei/main/scripts/install-release.sh | sudo bash
 ```
 
 ## Published Images

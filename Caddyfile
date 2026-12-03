@@ -1,0 +1,11 @@
+{
+	email {$HTTPS_EMAIL}
+}
+
+{$HTTPS_DOMAIN} {
+	reverse_proxy litellm.ingress:4000
+}
+
+ui.{$HTTPS_DOMAIN} {
+	reverse_proxy maas-ui:3001
+}
