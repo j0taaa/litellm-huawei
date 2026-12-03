@@ -546,17 +546,55 @@ td:has(.row-actions) {
 .model-check:hover { border-color: #bad1ca; background: #f6fbf9; }
 .model-check span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* Test page */
 .test-shell { display: grid; gap: 14px; }
 .test-controls {
   display: grid;
-  grid-template-columns: minmax(180px, 1fr) minmax(220px, 1.4fr) minmax(180px, 1fr) minmax(120px, 0.5fr);
-  gap: 10px;
-  align-items: end;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
   padding: 14px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: #fff;
 }
+.test-key-picker {
+  grid-column: span 2;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+}
+.test-key-picker .pagination, .test-bearer-key { grid-column: 1 / -1; }
+.test-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.test-field label { line-height: 18px; }
+.test-field input, .test-field select { width: 100%; height: 44px; }
+.test-bearer-input { position: relative; }
+.test-bearer-input input { padding-inline-end: 52px; }
+.test-key-visibility {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #50605a;
+}
+.test-key-visibility:hover { background: var(--green-soft); color: var(--green); }
+.test-field-note { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.4; }
+
+@media (max-width: 820px) {
+  .test-controls { grid-template-columns: minmax(0, 1fr); }
+  .test-key-picker { grid-column: auto; }
+}
+@media (max-width: 560px) {
+  .test-key-picker { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+}
+
 .chat-window {
   min-height: 360px;
   max-height: 56vh;
@@ -688,7 +726,7 @@ code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 12px; }
   .time-charts-controls { justify-content: flex-start; }
   .stats-controls, .stats-controls label { width: 100%; max-width: none; }
   .donut-chart { justify-self: center; }
-  .modal-form, .model-checks, .duration-controls, .config-grid, .pricing-range, .schedule-grid, .test-controls, .chat-composer { grid-template-columns: minmax(0, 1fr); }
+  .modal-form, .model-checks, .duration-controls, .config-grid, .pricing-range, .schedule-grid, .chat-composer { grid-template-columns: minmax(0, 1fr); }
   .config-grid { gap: 14px; }
   .toggle-row {
     width: 100%;
@@ -775,9 +813,7 @@ code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 12px; }
 .modal { width: min(760px, calc(100% - 36px)); padding: 0; max-width: none; }
 .modal::backdrop { background: rgba(12, 28, 24, 0.52); }
 .key-search { max-width: 360px; margin-bottom: 14px; }
-.key-picker { display: grid; gap: 8px; min-width: 0; }
 .model-display { display: block; }
-.test-controls { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1fr); }
 .stats-controls { flex-wrap: wrap; margin-bottom: 14px; }
 .panel, .chart-grid > *, .metrics > *, .test-shell > *, fieldset, td { min-width: 0; }
 td, .detail-heading code, .bar-row span, .chart-legend { overflow-wrap: anywhere; }
@@ -791,7 +827,7 @@ td, .detail-heading code, .bar-row span, .chart-legend { overflow-wrap: anywhere
   .account-menu .account { display: grid; }
   .sidebar nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .nav, .header-actions { justify-content: flex-start; }
-  .test-controls, .modal-form, .chart-grid, .donut-layout { grid-template-columns: minmax(0, 1fr); }
+  .modal-form, .chart-grid, .donut-layout { grid-template-columns: minmax(0, 1fr); }
   td[data-label]:not(:has(.row-actions)) {
     display: grid; grid-template-columns: minmax(72px, 30%) minmax(0, 1fr); gap: 8px; align-items: baseline;
   }

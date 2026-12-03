@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ImagePlus, MessageSquare, Send, Trash2, X } from "lucide-react";
+import { Eye, EyeOff, ImagePlus, MessageSquare, Send, Trash2, X } from "lucide-react";
 import type { ApiKeyListRow, ModelInfo } from "../../shared/types";
 import { api, messageFor, useKeys, useResource } from "../api";
 import { EmptyState, Header, Pagination, ResourceError } from "../components";
@@ -159,38 +159,50 @@ export function TestPage({ accountId, isAdmin }: { accountId: string; isAdmin: b
       />
       <div className="test-shell">
         <div className="test-controls">
-          <div className="key-picker">
-            <label>Search keys <input type="search" value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} /></label>
-            <label>API key
-            <select aria-label="API key" value={selectedKey} onChange={(event) => selectKey(event.target.value)} disabled={keysResource.loading}>
-              <option value="">{keysResource.loading ? "Loading keys" : "Select key"}</option>
-              {selectedKey && !keys.some((key) => keyIdentifier(key) === selectedKey) &&
-                <option value={selectedKey}>{selectedRow ? normalizeKeyRow(selectedRow).key_alias || "Selected key" : "Selected key"}</option>}
-              {keys.map((rawKey, index) => {
-                const row = normalizeKeyRow(rawKey);
-                const id = keyIdentifier(rawKey);
-                return id ? <option key={id || index} value={id}>{row.key_alias || row.key_name || id}</option> : null;
-              })}
-            </select>
-          </label>
+          <div className="test-key-picker">
+            <div className="test-field">
+              <label htmlFor="test-key-search">Search keys</label>
+              <input id="test-key-search" type="search" value={search}
+                onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
+            </div>
+            <div className="test-field">
+              <label htmlFor="test-selected-key">API key</label>
+              <select id="test-selected-key" value={selectedKey} onChange={(event) => selectKey(event.target.value)} disabled={keysResource.loading}>
+                <option value="">{keysResource.loading ? "Loading keys" : "Select key"}</option>
+                {selectedKey && !keys.some((key) => keyIdentifier(key) === selectedKey) &&
+                  <option value={selectedKey}>{selectedRow ? normalizeKeyRow(selectedRow).key_alias || "Selected key" : "Selected key"}</option>}
+                {keys.map((rawKey) => {
+                  const row = normalizeKeyRow(rawKey);
+                  const id = keyIdentifier(rawKey);
+                  return id ? <option key={id} value={id}>{row.key_alias || row.key_name || id}</option> : null;
+                })}
+              </select>
+            </div>
             {(keysResource.data?.total_pages ?? 1) > 1 &&
               <Pagination page={page} pages={keysResource.data!.total_pages!} onPage={setPage} />}
           </div>
-          <div className="key-picker">
-            <label>Bearer API key
-              <input type={revealed ? "text" : "password"} autoComplete="off" value={apiKey}
-                onChange={(event) => setApiKey(event.target.value)} placeholder="Paste the full sk-... key" />
-            </label>
-            <button type="button" className="secondary" aria-pressed={revealed} onClick={() => setRevealed(!revealed)}>
-              {revealed ? "Hide key" : "Reveal key"}
-            </button>
-          </div>
-          <label>Model
-            <select aria-label="Model" value={model} onChange={(event) => setModel(event.target.value)} disabled={modelsResource.loading}>
+          <div className="test-field">
+            <label htmlFor="test-model">Model</label>
+            <select id="test-model" value={model} onChange={(event) => setModel(event.target.value)} disabled={modelsResource.loading}>
               <option value="">{modelsResource.loading ? "Loading models" : "Select model"}</option>
               {allowedModels.map((item) => <option key={item.model_name} value={item.model_name}>{item.model_name}</option>)}
             </select>
-          </label>
+          </div>
+          <div className="test-field test-bearer-key">
+            <label htmlFor="test-bearer-key">Bearer API key</label>
+            <div className="test-bearer-input">
+              <input id="test-bearer-key" type={revealed ? "text" : "password"} autoComplete="off" value={apiKey}
+                aria-describedby="test-bearer-help"
+                onChange={(event) => setApiKey(event.target.value)} placeholder="Paste the full sk-... key" />
+              <button type="button" className="test-key-visibility" aria-label={revealed ? "Hide key" : "Reveal key"}
+                aria-controls="test-bearer-key" onClick={() => setRevealed(!revealed)}>
+                {revealed ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
+              </button>
+            </div>
+            <p id="test-bearer-help" className="test-field-note">
+              LiteLLM shows the full key only when you create it. Paste it here to send test requests with that key.
+            </p>
+          </div>
         </div>
         {keysResource.error && <ResourceError error={keysResource.error} retry={keysResource.reload} />}
         {modelsResource.error && <ResourceError error={modelsResource.error} retry={modelsResource.reload} />}
