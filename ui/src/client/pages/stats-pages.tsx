@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { Activity, BarChart3, DollarSign, KeyRound, Layers3, Users } from "lucide-react";
-import type { StatsSummary, StatsTimeBucket, StatsTimeframe } from "../../shared/types";
+import { Activity, BarChart3, CircleAlert, DollarSign, KeyRound, Layers3, Users } from "lucide-react";
+import type { StatsFailureRow, StatsLogStatus, StatsSummary, StatsTimeBucket, StatsTimeframe } from "../../shared/types";
 import { downloadCsv, messageFor, useResource } from "../api";
-import { Breakdown, EmptyState, Header, Metric, RecentLogs, ResourceError, StatsActions, StatsCharts, UsageOverTimeCharts } from "../components";
+import { Breakdown, EmptyState, Header, Metric, PanelTitle, RecentLogs, ResourceError, StatsActions, StatsCharts, UsageOverTimeCharts } from "../components";
 import type { RoutePath } from "../types";
 import { currency } from "../utils";
 
@@ -17,10 +17,12 @@ export function StatsPage({ scope, onNavigate, onBack }: StatsProps) {
   const [bucket, setBucket] = useState<StatsTimeBucket>("day");
   const [zone, setZone] = useState("utc");
   const [includeNonLlm, setIncludeNonLlm] = useState(false);
+  const [status, setStatus] = useState<StatsLogStatus>("all");
   const [page, setPage] = useState(1);
   const [exportError, setExportError] = useState("");
   const zoneLabel = zone === "utc8" ? "UTC+8" : "UTC";
   const query = new URLSearchParams({ timeframe, bucket, zone, includeNonLlm: String(includeNonLlm), page: String(page) });
+  if (status !== "all") query.set("status", status);
   const path = "/api/stats" + (scope ? `/${scope.type}s/${encodeURIComponent(scope.id)}` : "");
   const { data, loading, error, reload } = useResource<StatsSummary>(`${path}?${query}`);
   const exportHref = `${path}/export.csv?${query}`;
@@ -37,8 +39,9 @@ export function StatsPage({ scope, onNavigate, onBack }: StatsProps) {
         <StatsActions exportHref={exportHref} onExport={exportStats} onRefresh={reload} />
       </div>} />
     {exportError && <p role="alert">{exportError}</p>}
-    {scope && <div className="detail-heading">
-      <span className="muted">{scope.type === "team" ? "Team" : "API key"}</span><code>{scope.id}</code>
+    {scope?.type === "team" && <div className="detail-heading"><span className="muted">Team</span><code>{scope.id}</code></div>}
+    {scope?.type === "key" && data?.keyLabel && <div className="detail-heading">
+      <span className="muted">API key</span><strong>{data.keyLabel}</strong>
     </div>}
     <div className="stats-controls">
       <label>Timeframe
@@ -88,11 +91,37 @@ export function StatsPage({ scope, onNavigate, onBack }: StatsProps) {
           <Breakdown icon={<Users size={16} />} tone="violet" title="By team" rows={data.byTeam}
             onRowClick={onNavigate && ((row) => onNavigate(`/stats/teams/${encodeURIComponent(row.id || row.name)}`))} />
         </div>
+        <FailedAttempts rows={data.failedAttempts ?? []} total={data.failedTotal ?? 0} zone={zoneLabel} />
         <RecentLogs title={scope ? `Recent ${scope.type} spend logs` : "Recent spend logs"}
-          rows={data.recent} total={data.recentTotal ?? data.recent.length} page={page} onPage={setPage} zone={zoneLabel} />
+          rows={data.recent} total={data.recentTotal ?? data.recent.length} page={page} onPage={setPage} zone={zoneLabel}
+          status={status} onStatus={(next) => { setStatus(next); setPage(1); }} />
         <UsageOverTimeCharts rows={data.timeSeries} zone={zoneLabel} />
       </>}
   </section>;
+}
+
+function FailedAttempts({ rows, total, zone }: { rows: StatsFailureRow[]; total: number; zone: string }) {
+  const dateFormat = new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium", timeStyle: "short", timeZone: zone === "UTC+8" ? "Asia/Shanghai" : "UTC"
+  });
+  const shown = rows.reduce((sum, row) => sum + row.requests, 0);
+  return <div className="panel wide">
+    <div className="table-panel-head">
+      <PanelTitle icon={<CircleAlert size={16} />} title="Failed attempts" />
+      {total > 0 && <span className="muted">{shown === total ? total.toLocaleString()
+        : `${shown.toLocaleString()} of ${total.toLocaleString()}`} {total === 1 ? "attempt" : "attempts"} · {zone}</span>}
+    </div>
+    {rows.length ? <table aria-label="Failed attempts">
+      <thead><tr>
+        <th scope="col">Requested model</th><th scope="col">Reason</th><th scope="col">Attempts</th><th scope="col">Last seen</th>
+      </tr></thead>
+      <tbody>{rows.map(({ model, reason, requests, lastSeen }) => <tr key={JSON.stringify([model, reason])}>
+        <td data-label="Requested model">{model}</td><td data-label="Reason">{reason}</td>
+        <td data-label="Attempts">{requests.toLocaleString()}</td>
+        <td data-label="Last seen"><time dateTime={lastSeen}>{dateFormat.format(Date.parse(lastSeen))}</time></td>
+      </tr>)}</tbody>
+    </table> : <p className="muted">No failed attempts for this selection</p>}
+  </div>;
 }
 
 export function KeyStatsPage({ keyId, onBack }: { keyId: string; onBack: () => void }) {

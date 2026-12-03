@@ -282,10 +282,10 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
         { id: team, name: "Archived team (deleted)", requests: 1, spend: 0.5 },
         { id: missingTeam, name: `${missingTeam.slice(0, 8)}…`, requests: 1, spend: 0.5 }
       ]));
-      expect(response.json().byKey).toEqual([{ id: key, name: "Recorded key (deleted)", requests: 2, spend: 1 }]);
+      expect(response.json().byKey).toEqual([{ id: key, name: "Archived key (deleted)", requests: 2, spend: 1 }]);
       expect(response.json().recent).toEqual(expect.arrayContaining([
         expect.objectContaining({ team_id: "Archived team (deleted)", api_key: "Archived key (deleted)" }),
-        expect.objectContaining({ api_key: "Recorded key (deleted)" })
+        expect.objectContaining({ api_key: "Archived key (deleted)" })
       ]));
       const csv = await app.inject({ url: `/api/stats/export.csv?model=${model}`, cookies });
       expect(csv.body).toContain("Archived team (deleted)");
@@ -320,9 +320,9 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
     });
     await pool.query('UPDATE "LiteLLM_VerificationToken" SET key_alias = $1 WHERE token = $2', ["Renamed key", target]);
     const renamed = (await requestStats("", "")).json();
-    expect(renamed.recent[0].api_key).toBe("Recorded alias");
+    expect(renamed.recent[0].api_key).toBe("Renamed key");
     expect(renamed.recent[1].api_key).toBe("Renamed key");
-    expect(renamed.byKey[0].name).toBe("Recorded alias");
+    expect(renamed.byKey[0].name).toBe("Renamed key");
     await pool.query('UPDATE "LiteLLM_VerificationToken" SET user_id = $1, key_alias = $2 WHERE token = $3',
       [nextOwner, "New owner alias", target]);
     const main = await requestStats("", "zone=utc8");
@@ -330,7 +330,7 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
     expect(main.json().totals).toMatchObject(result.rows[0]);
     expect(main.json().recent).toHaveLength(10);
     expect(main.json().recent[0]).toMatchObject({ api_key: "Recorded alias", team_id: "No team" });
-    expect(main.json().recent[1].api_key).toBe("Unlabelled key");
+    expect(main.json().recent[1].api_key).toBe("Recorded alias");
     expect(main.json().byTeam).toEqual([{ id: "none", name: "No team", requests: 11, spend: result.rows[0].spend }]);
     expect(main.json().timeSeries[0].start).toMatch(/\+08:00$/);
     expect((await requestStats("", "includeNonLlm=true")).json().totals.requests).toBe(12);
@@ -349,6 +349,159 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
     expect(csv.body).not.toContain("New owner alias");
     expect((await requestStats(`/keys/${hashKey(tokenFor(admin))}`, "")).statusCode).toBe(403);
     expect((await requestStats("", "start_date=unexpected")).statusCode).toBe(400);
+  });
+
+  it("uses the same key labels in the key breakdown, recent logs, drill-down and CSV", async () => {
+    const model = `${prefix}-key-labels`;
+    const aliased = hashKey(`${model}-aliased`);
+    const unaliased = hashKey(`${model}-unaliased`);
+    const collision = hashKey(`${model}-collision`);
+    const dashboard = hashKey(`${model}-dashboard`);
+    const archived = hashKey(`${model}-archived`);
+    const missing = hashKey(`${model}-missing`);
+    try {
+      await pool.query(`
+        INSERT INTO "LiteLLM_VerificationToken" (token, key_alias, key_name, team_id, user_id, updated_at)
+        VALUES ($1,'key1',NULL,NULL,NULL,now()),
+               ($2,NULL,'sk-abcdefgh1234',NULL,$5,now()),
+               ($3,NULL,'sk-other1234',NULL,$5,now()),
+               ($4,NULL,NULL,'litellm-dashboard',$5,now())
+      `, [aliased, unaliased, collision, dashboard, internal]);
+      await pool.query(`
+        INSERT INTO "LiteLLM_DeletedVerificationToken" (id, token, key_alias, user_id, deleted_at)
+        VALUES ($1, $2, 'Archived key', $3, now())
+      `, [model, archived, internal]);
+      const app = await appPromise;
+      await pool.query(`
+        INSERT INTO "LiteLLM_SpendLogs" (request_id, call_type, api_key, spend, "startTime", "endTime", model, "user", team_id, metadata, status)
+        SELECT $1 || suffix, 'acompletion', api_key, 0, now(), now(), $1, $2::text, team_id, metadata, 'success'
+        FROM (VALUES
+          ('-alias', $3::text, NULL, '{}'::jsonb),
+          ('-raw-alias', $1 || '-aliased', NULL, '{}'::jsonb),
+          ('-metadata-hash', '', NULL, jsonb_build_object('user_api_key_hash', $3)),
+          ('-master-marker', 'litellm_proxy_master_key', NULL, '{}'::jsonb),
+          ('-master-hash', $4, NULL, '{}'::jsonb),
+          ('-parent', 'litellm_proxy_master_key', 'litellm-dashboard',
+                        jsonb_build_object('spend_logs_metadata', jsonb_build_object('huawei_parent_key_id', $3))),
+          ('-dashboard-key', $5, NULL, '{}'::jsonb),
+          ('-historical-dashboard', $10, 'litellm-dashboard', '{}'::jsonb),
+          ('-masked', $7, NULL, '{}'::jsonb),
+          ('-collision', $8, NULL, '{}'::jsonb),
+          ('-missing', $6, NULL, '{}'::jsonb),
+          ('-archived', $9, NULL, '{}'::jsonb)
+        ) AS input(suffix, api_key, team_id, metadata)
+      `, [model, internal, aliased, hashKey(config.litellmMasterKey), dashboard, missing, unaliased,
+        collision, archived, hashKey(`${model}-old-dashboard`)]);
+      const read = (suffix = "", cookie = adminCookie) => app.inject({
+        url: `/api/stats${suffix}?model=${model}&timeframe=all`, cookies: { maas_ui_session: cookie }
+      });
+      const response = await read();
+      expect(response.statusCode).toBe(200);
+      const summary = response.json();
+      expect(summary.byKey).toEqual(expect.arrayContaining([
+        { id: aliased, name: "key1", spend: 0, requests: 4 },
+        { id: "master-key", name: "Master key", spend: 0, requests: 2 },
+        { id: "dashboard-sessions", name: "Dashboard sessions", spend: 0, requests: 2 },
+        { id: archived, name: "Archived key (deleted)", spend: 0, requests: 1 },
+        { id: missing, name: `Key ${missing.slice(0, 8)}…`, spend: 0, requests: 1 },
+        expect.objectContaining({ id: unaliased, name: expect.stringMatching(/^sk-…1234 \(/) }),
+        expect.objectContaining({ id: collision, name: expect.stringMatching(/^sk-…1234 \(/) })
+      ]));
+      const names = summary.byKey.map((row: { name: string }) => row.name);
+      expect(new Set(names).size).toBe(7);
+      expect(names).toEqual(expect.arrayContaining(summary.recent.map((row: { api_key: string }) => row.api_key)));
+      expect((await read(`/keys/${aliased}`)).json()).toMatchObject({ keyLabel: "key1", totals: { requests: 4 } });
+      const maskedLabel = summary.byKey.find((row: { id: string }) => row.id === unaliased).name;
+      expect((await read(`/keys/${unaliased}`)).json()).toMatchObject({
+        keyLabel: maskedLabel, recent: [expect.objectContaining({ api_key: maskedLabel })]
+      });
+      expect((await read("/keys/dashboard-sessions", internalCookie)).json()).toMatchObject({
+        keyLabel: "Dashboard sessions", totals: { requests: 2 }
+      });
+      const sessionCsv = await read("/keys/dashboard-sessions/export.csv", internalCookie);
+      expect(sessionCsv.statusCode).toBe(200);
+      expect(sessionCsv.body.trimEnd().split("\r\n").slice(1)).toEqual([
+        expect.stringContaining("Dashboard sessions"), expect.stringContaining("Dashboard sessions")
+      ]);
+      const csv = await read("/export.csv");
+      expect(csv.statusCode).toBe(200);
+      for (const name of names) expect(csv.body).toContain(name);
+      expect(csv.body).not.toContain("sk-abcdefgh1234");
+      expect((await read("", internalCookie)).body).not.toContain('"name":"key1"');
+    } finally {
+      await pool.query('DELETE FROM "LiteLLM_SpendLogs" WHERE model = $1', [model]);
+      await pool.query('DELETE FROM "LiteLLM_DeletedVerificationToken" WHERE id = $1', [model]);
+      await pool.query('DELETE FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[])',
+        [[aliased, unaliased, collision, dashboard]]);
+    }
+  });
+
+  it("reports failed attempts by requested model and reason without adding them to successful usage", async () => {
+    const team = `${prefix}-failed-attempts`;
+    try {
+      await pool.query(`
+        INSERT INTO "LiteLLM_SpendLogs"
+          (request_id, call_type, api_key, spend, total_tokens, "startTime", "endTime", model, "user", team_id, metadata, status)
+        SELECT $1 || suffix, call_type, $2, spend, tokens, now() - age * interval '1 second',
+               now(), model, $3, $1, metadata, status
+        FROM (VALUES
+          ('-ok', 'acompletion', 1.5, 8, 12, 'tavily', '{}'::jsonb, 'success'),
+          ('-legacy', 'acompletion', 0, 0, 11, 'legacy', '{}'::jsonb, NULL),
+          ('-search', 'asearch', 0, 0, 10, 'tavily', '{}'::jsonb, 'success'),
+          ('-utility', '/v1/models', 0, 0, 9, '', '{}'::jsonb, 'success'),
+          ('-auth1', 'acompletion', 10, 10, 8, 'routed-model', '{"original_model_group":"missing-model","error_information":{"error_code":"401"}}', 'failure'),
+          ('-auth2', 'acompletion', 0, 0, 7, 'missing-model', '{"error_information":{"error_class":"AuthenticationError"}}', 'failure'),
+          ('-not-found', 'acompletion', 0, 0, 6, 'missing-model', '{"error_information":{"error_code":"404"}}', 'failure'),
+          ('-policy', 'acompletion', 0, 0, 5, 'denied', '{"error_information":{"error_class":"GuardrailViolation","error_code":"403"}}', 'failure'),
+          ('-provider', 'acompletion', 0, 0, 4, 'upstream', '{"status":"failure","error_information":{"error_code":"503"}}', NULL),
+          ('-utility-failed', '/v1/models', 0, 0, 3, '', '{"error_information":{"error_code":"401"}}', 'failure')
+        ) AS input(suffix, call_type, spend, tokens, age, model, metadata, status)
+      `, [team, hashKey(`${team}-token`), internal]);
+      const app = await appPromise;
+      const read = (query = "", suffix = "") => app.inject({
+        url: `/api/stats${suffix}?team=${team}&timeframe=all&${query}`, cookies: { maas_ui_session: internalCookie }
+      });
+      const response = await read();
+      expect(response.statusCode).toBe(200);
+      const summary = response.json();
+      expect(summary.totals).toMatchObject({ spend: 1.5, requests: 3, models: 2 });
+      expect(summary.timeSeries[0]).toMatchObject({ requests: 3, total_tokens: 8 });
+      expect(summary.byModel).toEqual([
+        { id: "tavily", name: "tavily", spend: 1.5, requests: 1 },
+        { id: "legacy", name: "legacy", spend: 0, requests: 1 },
+        { id: "search:tavily", name: "Search · tavily", spend: 0, requests: 1 }
+      ]);
+      expect(summary.byTeam).toMatchObject([{ id: team, spend: 1.5, requests: 3 }]);
+      expect(summary.byKey).toMatchObject([{ spend: 1.5, requests: 3 }]);
+      expect(summary.recentTotal).toBe(8);
+      expect(summary.failedTotal).toBe(5);
+      expect(summary.failedAttempts).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          model: "missing-model", reason: "Auth rejected", requests: 2,
+          lastSeen: summary.recent.find((row: { request_id: string }) => row.request_id === `${team}-auth2`).startTime
+        }),
+        expect.objectContaining({ model: "missing-model", reason: "Model not found", requests: 1 }),
+        expect.objectContaining({ model: "denied", reason: "Policy blocked", requests: 1 }),
+        expect.objectContaining({ model: "upstream", reason: "Provider error", requests: 1 })
+      ]));
+      const onlyFailed = (await read("status=failure")).json();
+      expect(onlyFailed.totals).toEqual(summary.totals);
+      expect(onlyFailed.failedAttempts).toEqual(summary.failedAttempts);
+      expect(onlyFailed.recentTotal).toBe(5);
+      expect(onlyFailed.recent.map((row: { status: string }) => row.status)).toEqual(Array(5).fill("failure"));
+      expect((await read("status=success")).json().recentTotal).toBe(3);
+      expect((await read("includeNonLlm=true")).json()).toMatchObject({
+        totals: { requests: 4 }, failedTotal: 6, recentTotal: 10
+      });
+      const csv = await read("status=failure", "/export.csv");
+      expect(csv.statusCode).toBe(200);
+      const csvRows = csv.body.trimEnd().split("\r\n");
+      expect(csvRows[0]).toMatch(/,status$/);
+      expect(csvRows.slice(1)).toHaveLength(5);
+      expect(csvRows.slice(1).every((row) => row.endsWith(",failure"))).toBe(true);
+    } finally {
+      await pool.query('DELETE FROM "LiteLLM_SpendLogs" WHERE team_id = $1', [team]);
+    }
   });
 
   it("encrypts session bearers, rejects tampering and a rotated key, and deletes plaintext rows", async () => {

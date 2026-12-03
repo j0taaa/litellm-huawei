@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { Activity, DollarSign, Download, RefreshCcw, ShieldCheck, Sparkles, TrendingUp, X } from "lucide-react";
-import type { StatsBreakdownRow, StatsTimeSeriesRow } from "../shared/types";
+import type { StatsBreakdownRow, StatsLogStatus, StatsTimeSeriesRow } from "../shared/types";
 import type { Tone } from "./types";
 import { ApiError, useKeys } from "./api";
 import { keyIdentifier, normalizeKeyRow } from "./form-state";
@@ -259,7 +259,7 @@ function DonutChart({ title, rows, showPercent = false }: { title: string; rows:
         <svg className="donut-chart" viewBox="0 0 120 120" role="img" aria-label={accessibleTitle}>
           <title>{accessibleTitle}</title>
           <circle cx="60" cy="60" r="42" fill="none" stroke="#edf2f0" strokeWidth="18" />
-          {total > 0 ? rows.map((row) => {
+          {total > 0 ? rows.filter((row) => row.spend !== 0).map((row) => {
             const fraction = row.spend / total;
             const dash = fraction * 263.89;
             const segment = <circle key={row.id || row.name} cx="60" cy="60" r="42" fill="none" stroke={row.color} strokeWidth="18" strokeDasharray={`${dash} ${263.89 - dash}`} strokeDashoffset={-offset} pathLength="263.89" transform="rotate(-90 60 60)" />;
@@ -282,7 +282,7 @@ function DonutChart({ title, rows, showPercent = false }: { title: string; rows:
 }
 
 function SpendBarChart({ title, rows, color }: { title: string; rows: StatsBreakdownRow[]; color: string }) {
-  const maxSpend = Math.max(0.000001, ...rows.map((row) => row.spend));
+  const maxSpend = Math.max(Number.MIN_VALUE, ...rows.map((row) => Math.abs(row.spend)));
   return (
     <div className="panel chart-panel">
       <PanelTitle icon={<DollarSign size={16} />} title={title} />
@@ -290,7 +290,9 @@ function SpendBarChart({ title, rows, color }: { title: string; rows: StatsBreak
         {rows.length ? rows.map((row) => (
           <div className="chart-bar-row" key={row.id || row.name}>
             <span title={row.name}>{row.name}</span>
-            <div className="chart-bar-track"><div className="chart-bar-fill" style={{ width: `${Math.max(4, (row.spend / maxSpend) * 100)}%`, background: color }} /></div>
+            <div className="chart-bar-track">
+              {row.spend !== 0 && <div className="chart-bar-fill" style={{ width: `${Math.max(4, (Math.abs(row.spend) / maxSpend) * 100)}%`, background: color }} />}
+            </div>
             <strong>{currency(row.spend)}</strong>
           </div>
         )) : <p className="muted">No spend</p>}
@@ -308,7 +310,9 @@ function BarChart({ title, rows, color }: { title: string; rows: StatsBreakdownR
         {rows.length ? rows.map((row) => (
           <div className="chart-bar-row" key={row.id || row.name}>
             <span title={row.name}>{row.name}</span>
-            <div className="chart-bar-track"><div className="chart-bar-fill" style={{ width: `${Math.max(4, (row.requests / maxRequests) * 100)}%`, background: color }} /></div>
+            <div className="chart-bar-track">
+              {row.requests > 0 && <div className="chart-bar-fill" style={{ width: `${Math.max(4, (row.requests / maxRequests) * 100)}%`, background: color }} />}
+            </div>
             <strong>{row.requests}</strong>
           </div>
         )) : <p className="muted">No requests</p>}
@@ -319,12 +323,13 @@ function BarChart({ title, rows, color }: { title: string; rows: StatsBreakdownR
 
 const logColumns = [
   ["startTime", "Time"], ["model", "Model"], ["api_key", "Key"],
-  ["team_id", "Team"], ["spend", "Spend"]
+  ["team_id", "Team"], ["status", "Status"], ["spend", "Spend"]
 ] as const;
 
-export function RecentLogs({ title, rows, page, total, onPage, zone }: {
+export function RecentLogs({ title, rows, page, total, onPage, zone, status, onStatus }: {
   title: string; rows: Array<Record<string, unknown>>; page: number; total: number;
   onPage: (page: number) => void; zone: string;
+  status: StatsLogStatus; onStatus: (status: StatsLogStatus) => void;
 }) {
   const dateFormat = new Intl.DateTimeFormat(undefined, {
     dateStyle: "medium", timeStyle: "short", timeZone: zone === "UTC+8" ? "Asia/Shanghai" : "UTC"
@@ -333,7 +338,16 @@ export function RecentLogs({ title, rows, page, total, onPage, zone }: {
   return <div className="panel wide">
     <div className="table-panel-head">
       <PanelTitle icon={<Activity size={16} />} title={title} />
-      <span className="muted">{rows.length ? `${start + 1}-${start + rows.length} of ${total} · ${zone}` : "0 logs"}</span>
+      <div className="stats-log-controls">
+        <label>Status
+          <select value={status} onChange={(event) => onStatus(event.target.value as StatsLogStatus)}>
+            <option value="all">All statuses</option>
+            <option value="success">Successful</option>
+            <option value="failure">Failed</option>
+          </select>
+        </label>
+        <span className="muted">{rows.length ? `${start + 1}-${start + rows.length} of ${total} · ${zone}` : "0 logs"}</span>
+      </div>
     </div>
     {rows.length ? <table>
       <thead><tr>{logColumns.map(([column, label]) => <th scope="col" key={column}>{label}</th>)}</tr></thead>
@@ -341,6 +355,11 @@ export function RecentLogs({ title, rows, page, total, onPage, zone }: {
         {logColumns.map(([column, label]) => {
           const value = row[column];
           const date = column === "startTime" ? Date.parse(String(value)) : NaN;
+          if (column === "status" && (value === "success" || value === "failure")) {
+            return <td key={column} data-label={label}><span className={`status ${value === "success" ? "active" : "blocked"}`}>
+              {value === "success" ? "Successful" : "Failed"}
+            </span></td>;
+          }
           return <td key={column} data-label={label}>{column === "spend" && typeof value === "number"
             ? currency(value) : Number.isFinite(date) ? dateFormat.format(date) : formatCell(value)}</td>;
         })}

@@ -28,7 +28,7 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
   const promptPolicies = new PromptPolicyStore(pool, litellm);
   const promptSkills = new PromptSkillStore(pool, litellm);
   const sessions = new SessionStore(pool, config.sessionSecret);
-  const stats = new SqlStats(pool);
+  const stats = new SqlStats(pool, config.litellmMasterKey);
   const callbackStatus = huaweiCallbackStatus(litellm, config.litellmMasterKey);
   const app = Fastify({
     logger: true,

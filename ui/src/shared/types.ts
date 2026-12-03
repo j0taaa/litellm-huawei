@@ -174,9 +174,21 @@ export type StatsSummary = {
     start: string | null;
     end: string | null;
   };
+  keyLabel: string | null;
+  failedTotal: number;
+  failedAttempts: StatsFailureRow[];
   recentTotal?: number;
   recent: Array<Record<string, unknown>>;
 };
+
+export type StatsFailureRow = {
+  model: string;
+  reason: string;
+  requests: number;
+  lastSeen: string;
+};
+
+export type StatsLogStatus = "all" | "success" | "failure";
 
 export type StatsBreakdownRow = {
   id?: string;

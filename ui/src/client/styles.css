@@ -288,6 +288,19 @@ td:has(.row-actions) {
   justify-content: space-between;
   gap: 12px;
 }
+/* Stats */
+.stats-log-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.stats-log-controls label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.stats-log-controls select { width: auto; }
 .pagination {
   display: flex;
   align-items: center;

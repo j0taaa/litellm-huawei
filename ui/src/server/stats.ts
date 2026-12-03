@@ -1,6 +1,6 @@
 const exportColumns = [
   "startTime", "model", "api_key", "team_id", "spend",
-  "prompt_tokens", "completion_tokens", "total_tokens", "end_user", "request_id", "call_type"
+  "prompt_tokens", "completion_tokens", "total_tokens", "end_user", "request_id", "call_type", "status"
 ] as const;
 
 export const spendCsvHeader = exportColumns.join(",") + "\r\n";

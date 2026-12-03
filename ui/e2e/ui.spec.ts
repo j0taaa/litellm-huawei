@@ -725,29 +725,39 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
     model: "glm-5.1",
     api_key: index % 2 ? "key-b" : "key-a",
     team_id: index % 2 ? "team-b" : "team-a",
-    spend: 0.1
+    spend: index === 0 ? 0 : 0.1,
+    status: index === 0 ? "failure" : "success"
   }));
   const summary = {
     totals: { spend: 12.6, requests: 17, keys: 2, teams: 2, models: 2 },
-    byModel: [{ id: "glm-5.1", name: "glm-5.1", spend: 0.04559964, requests: 12 }, { id: "deepseek-v4-flash", name: "deepseek-v4-flash", spend: 0, requests: 5 }],
-    byKey: [{ id: "key-a", name: "Production app", spend: 12, requests: 12 }, { id: "key-b", name: "Batch jobs", spend: 0.6, requests: 5 }],
+    byModel: [{ id: "glm-5.1", name: "glm-5.1", spend: 0.04559964, requests: 12 }, { id: "deepseek-v4-flash", name: "deepseek-v4-flash", spend: 0, requests: 0 }],
+    byKey: [
+      { id: "key-a", name: "Production app", spend: 12, requests: 12 },
+      { id: "key-b", name: "Batch jobs", spend: 1e-10, requests: 5 },
+      { id: "key-c", name: "Free jobs", spend: 0, requests: 1 }
+    ],
     byTeam: [{ id: "team-a", name: "team-a", spend: 0.6, requests: 6 }, { id: "team-b", name: "team-b", spend: 0.6, requests: 6 }],
     timeSeries: [
       { label: "06-11", start: "2026-06-11T00:00:00.000Z", spend: 0.4, requests: 4, prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
       { label: "06-12", start: "2026-06-12T00:00:00.000Z", spend: 0.8, requests: 8, prompt_tokens: 200, completion_tokens: 100, total_tokens: 300 }
     ],
     range: { timeframe: "7d", bucket: "day", start: "2026-06-11T00:00:00.000Z", end: "2026-06-12T23:00:00.000Z" },
-    recentTotal: recent.length,
+    failedTotal: 1,
+    failedAttempts: [{ model: "missing-model", reason: "Auth rejected", requests: 1, lastSeen: recent[0].startTime }],
     recent
   };
   await page.route("**/api/stats**", async (route) => {
-    if (new URL(route.request().url()).pathname.endsWith("/export.csv")) {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/export.csv")) {
       await route.fulfill({ status: 422, json: { error: "CSV exports are limited to 50,000 requests." } });
       return;
     }
-    const pageNumber = Number(new URL(route.request().url()).searchParams.get("page") || 1);
+    const pageNumber = Number(url.searchParams.get("page") || 1);
+    const status = url.searchParams.get("status");
+    const logs = status ? recent.filter((row) => row.status === status) : recent;
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
-      ...summary, recent: recent.slice((pageNumber - 1) * 10, pageNumber * 10)
+      ...summary, keyLabel: url.pathname.includes("/keys/") ? "Production app" : null,
+      recentTotal: logs.length, recent: logs.slice((pageNumber - 1) * 10, pageNumber * 10)
     }) });
   });
 
@@ -778,18 +788,34 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
     expect(sidebar?.height).toBe(page.viewportSize()!.height);
   }
   await expect(page.getByRole("img", { name: "Spend by model %" })).toBeVisible();
-  for (const name of ["Spend by key", "Requests by model"]) {
+  await expect(modelDonut.locator("circle[stroke-dasharray]")).toHaveCount(1);
+  for (const [name, count] of [["Spend by key", 3], ["Requests by model", 2]] as const) {
     const chart = page.getByRole("img", { name });
     await expect(chart).toBeVisible();
     const tracks = chart.locator(".chart-bar-track");
-    await expect(tracks).toHaveCount(2);
+    await expect(tracks).toHaveCount(count);
     const edges = await tracks.evaluateAll((elements) => elements.map((element) => {
       const { left, right } = element.getBoundingClientRect();
       return { left, right };
     }));
     expect(edges[0].right).toBeGreaterThan(edges[0].left);
-    expect(edges[1], name).toEqual(edges[0]);
+    for (const edge of edges.slice(1)) expect(edge, name).toEqual(edges[0]);
   }
+  const spendBars = page.getByRole("img", { name: "Spend by key" }).locator(".chart-bar-row");
+  await expect(spendBars.filter({ hasText: "Free jobs" }).locator(".chart-bar-fill")).toHaveCount(0);
+  await expect(spendBars.filter({ hasText: "Batch jobs" }).locator(".chart-bar-fill")).toBeVisible();
+  await expect(page.getByRole("img", { name: "Requests by model" }).locator(".chart-bar-row")
+    .filter({ hasText: "deepseek-v4-flash" }).locator(".chart-bar-fill")).toHaveCount(0);
+  const failed = page.getByRole("table", { name: "Failed attempts" });
+  await expect(failed.getByRole("row").filter({ hasText: "missing-model" })).toContainText("Auth rejected");
+  await expect(failed.locator("time")).toHaveAttribute("datetime", recent[0].startTime);
+  await expect(page.getByRole("img", { name: "Requests by model" })).not.toContainText("missing-model");
+  await page.getByLabel("Status").selectOption("failure");
+  await expect(page.getByText("1-1 of 1")).toBeVisible();
+  await expect(page.getByRole("cell", { name: /^(Status )?Failed$/ })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /[?&]status=failure/);
+  await expect(failed).toBeVisible();
+  await page.getByLabel("Status").selectOption("all");
   await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/export\.csv\?[^"]*timeframe=/);
   await page.getByRole("link", { name: "Download CSV" }).click();
   await expect(page.getByRole("alert")).toContainText("50,000 requests");
@@ -807,7 +833,7 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   await expect(page).toHaveURL(/\/stats\/keys\/key-a$/);
   await expect(page.getByRole("heading", { name: "Key stats" })).toBeVisible();
   await expect(page.getByText("API key")).toBeVisible();
-  await expect(page.locator(".detail-heading code")).toHaveText("key-a");
+  await expect(page.locator(".detail-heading strong")).toHaveText("Production app");
   await expect(page.getByRole("img", { name: "Key spend by model" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/keys\/key-a\/export\.csv\?[^"]*timeframe=/);
   await expect(page.getByText("Recent key spend logs")).toBeVisible();
