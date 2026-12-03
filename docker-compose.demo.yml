@@ -11,10 +11,6 @@ services:
       - traefik.http.routers.demo-litellm.entrypoints=websecure
       - traefik.http.routers.demo-litellm.tls.certresolver=le
       - traefik.http.routers.demo-litellm.service=demo-litellm
-      - traefik.http.routers.demo-litellm-port.rule=Host(`demo-litellm.hwctools.site`) || Host(`demo-huawei-litellm-ui.hwctools.site`)
-      - traefik.http.routers.demo-litellm-port.entrypoints=litellm
-      - traefik.http.routers.demo-litellm-port.tls.certresolver=le
-      - traefik.http.routers.demo-litellm-port.service=demo-litellm
       - traefik.http.services.demo-litellm.loadbalancer.server.port=4000
     networks:
       default:
@@ -24,6 +20,9 @@ services:
 
   maas-ui:
     ports: !reset []
+    build:
+      args:
+        VITE_LITELLM_UI_URL: https://demo-litellm.hwctools.site/ui/
     environment:
       LITELLM_BASE_URL: http://demo-litellm-internal:4000
     labels:
