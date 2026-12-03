@@ -145,7 +145,7 @@ export function SearchToolsPage() {
               <input
                 value={form.search_tool_name}
                 onChange={(event) => setForm({ ...form, search_tool_name: event.target.value })}
-                pattern="[A-Za-z0-9_-]+"
+                pattern={"[A-Za-z0-9_\\-]+"}
                 title="Use letters, numbers, hyphens, and underscores."
                 placeholder="perplexity-search"
                 required

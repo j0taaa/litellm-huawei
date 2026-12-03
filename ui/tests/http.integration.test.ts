@@ -179,6 +179,121 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
     expect(JSON.parse(String(request.mock.calls[0][2]?.body))).toEqual({ model_name: "routing-alias", model_info: {} });
   });
 
+  it.each([
+    [403, "litellm.PermissionDeniedError: OpenAIException - The model service you are trying to access has not been enabled. Enable the built-in model service and try again. LiteLLM: Model group failed. No fallback was attempted.", 403],
+    [502, "Provider returned modelarts.81004", 403],
+    [403, "API key does not have access to this model", 403]
+  ])("maps only Huawei's disabled-model error (HTTP %s, %s)", async (status, message, expectedStatus) => {
+    intercept = async (path) => {
+      if (path === "/chat/completions") throw new HttpError(status, message);
+    };
+    try {
+      const result = await (await appPromise).inject({
+        method: "POST", url: "/api/test/chat",
+        headers: { origin }, cookies: { maas_ui_session: adminCookie },
+        payload: { api_key: "sk-zz-e2e-playground", model: "deepseek-v4.1-flash-1017",
+          messages: [{ role: "user", content: "Hi" }] }
+      });
+      expect(result.statusCode).toBe(expectedStatus);
+      expect(result.json().error).toBe(message.startsWith("API key") ? message :
+        "This model is not enabled in your Huawei MaaS console. Enable it in ModelArts or select another model.");
+    } finally {
+      intercept = undefined;
+    }
+  });
+
+  it("lists committed model changes when the router inventory is stale", async () => {
+    const id = `custom-${prefix}`;
+    const stale = { model_name: "stale", model_info: { id, db_model: true, key: "old-upstream" },
+      litellm_params: { model: "old-upstream", custom_llm_provider: "openai", api_key: "mock-credential" } };
+    const configModel = { model_name: "yaml-only", model_info: { id: "yaml", db_model: false } };
+    let routerModels: unknown[] = [configModel];
+    intercept = async (path) => {
+      if (path === "/model/info") return { data: routerModels };
+      if (path === `/v2/model/info?modelId=${id}`) return { data: [stale] };
+      if (path.startsWith("/v2/model/info?modelId=")) return { data: [] };
+    };
+    const listModels = async () => {
+      const result = await (await appPromise).inject({
+        url: "/api/models", cookies: { maas_ui_session: adminCookie }
+      });
+      expect(result.statusCode).toBe(200);
+      expect(result.body).not.toContain("mock-credential");
+      return result.json().data;
+    };
+    try {
+      await pool.query(`
+        INSERT INTO "LiteLLM_ProxyModelTable" (model_id, model_name, litellm_params, model_info, created_by, updated_by)
+        VALUES ($1, 'created', '{}', '{"key":"first-upstream","huawei_catalog_managed":true}', $2, $2)
+      `, [id, admin]);
+      expect(await listModels()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ model_name: "yaml-only" }),
+        expect.objectContaining({ model_name: "created", upstream_model: "first-upstream",
+          model_info: expect.objectContaining({ id, huawei_catalog_managed: true }) })
+      ]));
+      routerModels.push(stale);
+      await pool.query(`
+        UPDATE "LiteLLM_ProxyModelTable"
+        SET model_name = 'edited', model_info = '{"key":"new-upstream","litellm_provider":"openrouter"}'
+        WHERE model_id = $1
+      `, [id]);
+      const models = await listModels();
+      expect(models.filter((row: typeof stale) => row.model_info.id === id)).toEqual([
+        expect.objectContaining({ model_name: "edited", upstream_model: "new-upstream",
+          litellm_params: { model: "new-upstream", custom_llm_provider: "openrouter" } })
+      ]);
+      await pool.query('DELETE FROM "LiteLLM_ProxyModelTable" WHERE model_id = $1', [id]);
+      expect((await listModels()).map((row: typeof stale) => row.model_info.id)).not.toContain(id);
+    } finally {
+      intercept = undefined;
+      await pool.query('DELETE FROM "LiteLLM_ProxyModelTable" WHERE model_id = $1', [id]);
+    }
+  });
+
+  it("labels historical deleted teams and keys without duplicating or exposing another user's spend", async () => {
+    const team = `${prefix}-archived-team`;
+    const key = hashKey(`${prefix}-archived-key`);
+    const missingTeam = `${prefix}-missing-team`;
+    const model = `${prefix}-deleted`;
+    try {
+      await pool.query(`
+        INSERT INTO "LiteLLM_DeletedTeamTable" (id, team_id, team_alias, deleted_at)
+        VALUES ($1 || '-old', $1, 'Old team', now() - interval '1 day'), ($1, $1, 'Archived team', now())
+      `, [team]);
+      await pool.query(`
+        INSERT INTO "LiteLLM_DeletedVerificationToken" (id, token, key_alias, user_id, deleted_at)
+        VALUES ($1 || '-old', $2, 'Old key', $3, now() - interval '1 day'), ($1, $2, 'Archived key', $3, now()),
+               ($1 || '-other', $2, 'Other user key', $4, now() + interval '1 minute')
+      `, [team, key, internal, nextOwner]);
+      await pool.query(`
+        INSERT INTO "LiteLLM_SpendLogs" (request_id, call_type, api_key, spend, "startTime", "endTime", model, "user", team_id, metadata)
+        VALUES ($1, 'acompletion', $2, 0.5, now(), now(), $1, $3, $4, '{}'),
+               ($1 || '-missing', 'acompletion', $2, 0.5, now(), now(), $1, $3, $5, '{"key_alias":"Recorded key"}')
+      `, [model, key, internal, team, missingTeam]);
+      const app = await appPromise;
+      const cookies = { maas_ui_session: internalCookie };
+      const response = await app.inject({ url: `/api/stats?model=${model}`, cookies });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().totals.requests).toBe(2);
+      expect(response.json().byTeam).toEqual(expect.arrayContaining([
+        { id: team, name: "Archived team (deleted)", requests: 1, spend: 0.5 },
+        { id: missingTeam, name: `${missingTeam.slice(0, 8)}…`, requests: 1, spend: 0.5 }
+      ]));
+      expect(response.json().byKey).toEqual([{ id: key, name: "Recorded key (deleted)", requests: 2, spend: 1 }]);
+      expect(response.json().recent).toEqual(expect.arrayContaining([
+        expect.objectContaining({ team_id: "Archived team (deleted)", api_key: "Archived key (deleted)" }),
+        expect.objectContaining({ api_key: "Recorded key (deleted)" })
+      ]));
+      const csv = await app.inject({ url: `/api/stats/export.csv?model=${model}`, cookies });
+      expect(csv.body).toContain("Archived team (deleted)");
+      expect(csv.body).not.toContain("Other user key");
+    } finally {
+      await pool.query('DELETE FROM "LiteLLM_SpendLogs" WHERE model = $1', [model]);
+      await pool.query('DELETE FROM "LiteLLM_DeletedVerificationToken" WHERE token = $1', [key]);
+      await pool.query('DELETE FROM "LiteLLM_DeletedTeamTable" WHERE team_id = $1', [team]);
+    }
+  });
+
   it("aggregates the same results as direct SQL and scopes both the UI and CSV to the user", async () => {
     await pool.query(`
       INSERT INTO "LiteLLM_SpendLogs"

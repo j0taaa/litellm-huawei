@@ -12,6 +12,7 @@ import { loadConfig, type ServerConfig } from "./config.js";
 import { arrayFrom, filenamePart, normalizeModelInfoResponse, objectField, publicSession, sendCsv, stringField } from "./http-utils.js";
 import { HttpError, LiteLLMClient } from "./litellm.js";
 import { propagateKeyMetadata, pruneAssignments, updateKey, updateWithCompensation, withMetadataLock } from "./metadata-transaction.js";
+import { readModels } from "./model-inventory.js";
 import { syncHuaweiModels } from "./model-sync.js";
 import { PromptPolicyStore, assignmentInputSchema, policyInputSchema } from "./prompt-policies.js";
 import { PromptSkillStore, skillAssignmentInputSchema, skillInputSchema } from "./prompt-skills.js";
@@ -139,7 +140,7 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
 
   app.get("/api/models", async (request, reply) => {
     const session = await requireAdmin(request, reply);
-    return normalizeModelInfoResponse(await litellm.request("/model/info", session.litellmKey));
+    return normalizeModelInfoResponse(await readModels(pool, litellm, session.litellmKey));
   });
 
   app.post("/api/models", async (request, reply) => {
@@ -532,8 +533,8 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Request failed";
-      if (message.includes("ModelArts.81004")) {
-        throw new HttpError(403, "This model is not enabled for the Huawei MaaS account. Enable it in ModelArts or select another model.");
+      if (/\bModelArts\.81004\b|\bthe model service you are trying to access has not been enabled\b/i.test(message)) {
+        throw new HttpError(403, "This model is not enabled in your Huawei MaaS console. Enable it in ModelArts or select another model.");
       }
       if (isHuaweiProviderAuthError(message)) {
         throw new HttpError(502, "Huawei MaaS provider API key is missing or invalid in LiteLLM. Set HUAWEI_MAAS_API_KEY and restart the stack.");

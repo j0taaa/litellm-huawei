@@ -107,10 +107,12 @@ test("navigate main MaaS UI pages", async ({ page }) => {
       return;
     }
     if (method === "PATCH") {
-      updateUrl = route.request().url();
-      updatePayload = route.request().postDataJSON();
-      if (Object.keys(updatePayload || {}).length === 1 && updatePayload?.blocked === true) {
-        togglePayload = updatePayload;
+      const payload = route.request().postDataJSON();
+      if (Object.keys(payload || {}).length === 1 && payload?.blocked === true) {
+        togglePayload = payload;
+      } else {
+        updateUrl = route.request().url();
+        updatePayload = payload;
       }
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true }) });
       return;
@@ -278,6 +280,7 @@ test("navigate main MaaS UI pages", async ({ page }) => {
   await page.getByPlaceholder("Production app").fill("Edited key");
   await page.getByLabel("Block key").check();
   await page.getByRole("dialog").getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByRole("dialog")).toBeHidden();
   expect(updateUrl).toContain("/api/keys/hash-delete-test");
   expect(updatePayload).toMatchObject({
     key_alias: "Edited key",
@@ -672,11 +675,13 @@ test("manages LiteLLM search tools", async ({ page }) => {
 
   await page.getByRole("button", { name: "Create search tool" }).click();
   await expect(page.getByRole("dialog", { name: "Create search tool" })).toBeVisible();
-  await page.getByLabel("Search tool name").fill("new search");
-  await page.getByRole("dialog").getByRole("button", { name: "Create search tool" }).click();
-  await expect(page.getByRole("dialog", { name: "Create search tool" })).toBeVisible();
-  expect(createPayload).toBeUndefined();
-  await page.getByLabel("Search tool name").fill("new-search");
+  const nameInput = page.getByLabel("Search tool name");
+  for (const invalidName of ["new search", "new/search", "new!search"]) {
+    await nameInput.fill(invalidName);
+    expect(await nameInput.evaluate((input: HTMLInputElement) => input.validity.patternMismatch)).toBe(true);
+  }
+  await nameInput.fill("new-search");
+  expect(await nameInput.evaluate((input: HTMLInputElement) => input.checkValidity())).toBe(true);
   await page.getByLabel("Search provider").selectOption("perplexity");
   await page.getByLabel("API key").fill("pplx-test");
   await page.getByLabel("API base").fill("https://api.perplexity.ai");
@@ -723,7 +728,7 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   }));
   const summary = {
     totals: { spend: 1.2, requests: 12, keys: 2, teams: 2, models: 1 },
-    byModel: [{ id: "glm-5.1", name: "glm-5.1", spend: 1.2, requests: 12 }],
+    byModel: [{ id: "glm-5.1", name: "glm-5.1", spend: 0.04559964, requests: 12 }],
     byKey: [{ id: "key-a", name: "Production app", spend: 0.6, requests: 6 }, { id: "key-b", name: "Batch jobs", spend: 0.6, requests: 6 }],
     byTeam: [{ id: "team-a", name: "team-a", spend: 0.6, requests: 6 }, { id: "team-b", name: "team-b", spend: 0.6, requests: 6 }],
     timeSeries: [
@@ -757,6 +762,20 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   await usageOverTime.locator(".line-chart-point").first().hover();
   await expect(usageOverTime.locator(".line-chart-tooltip").first()).toBeVisible();
   await expect(page.getByRole("img", { name: "Spend by team" })).toBeVisible();
+  const modelDonut = page.getByRole("img", { name: "Spend by model %" });
+  await expect(modelDonut.locator("title")).toHaveText(/0\.04559964/);
+  const fitsInsideRing = await modelDonut.locator(".chart-value").evaluate((text: SVGGraphicsElement) => {
+    const bounds = text.getBBox();
+    return bounds.x >= 28 && bounds.x + bounds.width <= 92;
+  });
+  expect(fitsInsideRing).toBe(true);
+  if (page.viewportSize()!.width > 920) {
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+    const sidebar = await page.locator(".sidebar").boundingBox();
+    expect(sidebar?.y).toBe(0);
+    expect(sidebar?.height).toBe(page.viewportSize()!.height);
+  }
   await expect(page.getByRole("img", { name: "Spend by model %" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Spend by key" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Requests by model" })).toBeVisible();

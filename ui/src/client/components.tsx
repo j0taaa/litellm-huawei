@@ -237,23 +237,37 @@ function LineChart({
   );
 }
 
+const compactSpend = new Intl.NumberFormat(undefined, {
+  style: "currency", currency: "USD", notation: "compact", maximumSignificantDigits: 3
+});
+const tinySpend = new Intl.NumberFormat(undefined, {
+  style: "currency", currency: "USD", notation: "scientific", maximumSignificantDigits: 3
+});
+const exactSpend = new Intl.NumberFormat(undefined, {
+  style: "currency", currency: "USD", maximumSignificantDigits: 21
+});
+
 function DonutChart({ title, rows, showPercent = false }: { title: string; rows: Array<StatsBreakdownRow & { color: string }>; showPercent?: boolean }) {
   const total = rows.reduce((sum, row) => sum + row.spend, 0);
+  const label = (total !== 0 && Math.abs(total) < 0.001 ? tinySpend : compactSpend).format(total);
+  const accessibleTitle = `${title} · Total ${exactSpend.format(total)}`;
   let offset = 0;
   return (
     <div className="panel chart-panel">
       <PanelTitle icon={<DollarSign size={16} />} title={title} />
       <div className="donut-layout">
-        <svg className="donut-chart" viewBox="0 0 120 120" role="img" aria-label={title}>
+        <svg className="donut-chart" viewBox="0 0 120 120" role="img" aria-label={accessibleTitle}>
+          <title>{accessibleTitle}</title>
           <circle cx="60" cy="60" r="42" fill="none" stroke="#edf2f0" strokeWidth="18" />
           {total > 0 ? rows.map((row) => {
             const fraction = row.spend / total;
             const dash = fraction * 263.89;
-            const segment = <circle key={row.id || row.name} cx="60" cy="60" r="42" fill="none" stroke={row.color} strokeWidth="18" strokeDasharray={`${dash} ${263.89 - dash}`} strokeDashoffset={-offset} pathLength="263.89" />;
+            const segment = <circle key={row.id || row.name} cx="60" cy="60" r="42" fill="none" stroke={row.color} strokeWidth="18" strokeDasharray={`${dash} ${263.89 - dash}`} strokeDashoffset={-offset} pathLength="263.89" transform="rotate(-90 60 60)" />;
             offset += dash;
             return segment;
           }) : null}
-          <text x="60" y="56" textAnchor="middle" className="chart-value">{currency(total)}</text>
+          <text x="60" y="56" textAnchor="middle" className="chart-value"
+            textLength={label.length > 8 ? 54 : undefined} lengthAdjust="spacingAndGlyphs">{label}</text>
           <text x="60" y="72" textAnchor="middle" className="chart-label">total</text>
         </svg>
         <div className="chart-legend">

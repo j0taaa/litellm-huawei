@@ -70,13 +70,16 @@ textarea { min-height: 86px; resize: vertical; }
 .notice { color: #176342; background: #ecfdf4; border: 1px solid #b8ebce; padding: 10px; border-radius: 6px; }
 
 .app {
-  height: 100vh;
+  min-height: 100dvh;
   display: grid;
   grid-template-columns: 248px minmax(0, 1fr);
-  overflow: hidden;
+  background: #132c2c;
 }
 .sidebar {
-  height: 100vh;
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100dvh;
   min-height: 0;
   background:
     linear-gradient(180deg, rgba(37, 99, 235, 0.14), transparent 34%),
@@ -130,8 +133,6 @@ nav { display: grid; align-content: start; gap: 8px; min-height: 0; overflow-y: 
 .content {
   min-width: 0;
   min-height: 0;
-  height: 100vh;
-  overflow-y: auto;
   padding: 22px;
   background: linear-gradient(180deg, #f7faf9 0%, #eef3f4 100%);
 }
@@ -244,8 +245,8 @@ td:has(.row-actions) {
 .line-chart-tooltip text + text { font-size: 12px; }
 .line-chart-label { fill: var(--muted); font-size: 11px; }
 .donut-layout { display: grid; grid-template-columns: 150px 1fr; align-items: center; gap: 14px; }
-.donut-chart { width: 150px; height: 150px; transform: rotate(-90deg); }
-.donut-chart text { transform: rotate(90deg); transform-origin: 60px 60px; }
+.donut-chart { width: 150px; height: 150px; }
+.donut-chart .chart-value { font-size: 11px; }
 .chart-value { font-size: 12px; font-weight: 800; fill: #20302b; }
 .chart-label { font-size: 9px; fill: var(--muted); }
 .chart-legend { display: grid; gap: 8px; }
@@ -651,7 +652,7 @@ code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 12px; }
 .search-test-result small { color: inherit; opacity: 0.82; }
 
 @media (max-width: 920px) {
-  .app { height: auto; min-height: 100vh; grid-template-columns: 1fr; align-content: start; overflow: visible; }
+  .app { grid-template-columns: 1fr; align-content: start; background: none; }
   .sidebar {
     position: sticky;
     top: 0;
@@ -747,7 +748,7 @@ code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 12px; }
   }
   .chat-message { width: 100%; }
   .weekday-checks { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .content { height: auto; min-height: 100vh; overflow: visible; padding: 14px; }
+  .content { min-height: 100vh; padding: 14px; }
   .header { align-items: flex-start; flex-direction: column; }
 }
 

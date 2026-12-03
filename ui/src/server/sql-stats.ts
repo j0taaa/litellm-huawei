@@ -48,8 +48,13 @@ export class SqlStats {
     const modelName = `COALESCE(NULLIF(l.model_group, ''), NULLIF(l.model, ''), 'unknown')`;
     const recordedAlias = `COALESCE(NULLIF(l.metadata->>'user_api_key_alias', ''), NULLIF(l.metadata->>'key_alias', ''))`;
     const liveAlias = `NULLIF(k.key_alias, '')`;
+    const deletedAlias = `CASE WHEN dk.token IS NOT NULL THEN
+      COALESCE(NULLIF(dk.key_alias, ''), CASE WHEN dk.token ~ '^[a-f0-9]{64}$' THEN left(dk.token, 8) || '…' END, 'Unlabelled key')
+    END`;
     const teamId = `COALESCE(NULLIF(l.team_id, ''), 'none')`;
-    const teamName = `COALESCE(NULLIF(t.team_alias, ''), NULLIF(l.team_id, ''), 'No team')`;
+    const shortTeam = `CASE WHEN length(l.team_id) > 12 THEN left(l.team_id, 8) || '…' ELSE NULLIF(l.team_id, '') END`;
+    const teamName = `CASE WHEN dt.team_id IS NOT NULL THEN COALESCE(NULLIF(dt.team_alias, ''), ${shortTeam}) || ' (deleted)'
+      ELSE COALESCE(NULLIF(t.team_alias, ''), ${shortTeam}, 'No team') END`;
     const clauses = [`l."startTime" <= (now() AT TIME ZONE 'UTC') + interval '2 minutes'`];
     if (timeframe !== "all") clauses.push(`l."startTime" >= (now() AT TIME ZONE 'UTC') - ${parameter(hoursByTimeframe[timeframe])}::int * interval '1 hour'`);
     if (options.includeNonLlm !== "true") {
@@ -65,12 +70,24 @@ export class SqlStats {
       FROM "LiteLLM_SpendLogs" l
       LEFT JOIN "LiteLLM_VerificationToken" k ON k.token = ${parentKey}${owner ? ` AND k.user_id = ${owner}` : ""}
       LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = NULLIF(l.team_id, '')
+      LEFT JOIN LATERAL (
+        SELECT team_id, team_alias FROM "LiteLLM_DeletedTeamTable"
+        WHERE t.team_id IS NULL AND team_id = NULLIF(l.team_id, '')
+        ORDER BY deleted_at DESC NULLS LAST, id DESC LIMIT 1
+      ) dt ON true
+      LEFT JOIN LATERAL (
+        SELECT token, key_alias FROM "LiteLLM_DeletedVerificationToken"
+        WHERE k.token IS NULL AND token = ${parentKey}${owner ? ` AND user_id = ${owner}` : ""}
+        ORDER BY deleted_at DESC NULLS LAST, id DESC LIMIT 1
+      ) dk ON true
       WHERE ${clauses.join(" AND ")}
     `;
     const offset = (page - 1) * pageSize;
     const ordered = `
       SELECT to_char(l."startTime", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "startTime",
-             ${modelName} AS model, COALESCE(${recordedAlias}, ${liveAlias}, 'Unlabelled key') AS api_key,
+             ${modelName} AS model,
+             CASE WHEN dk.token IS NOT NULL THEN COALESCE(${recordedAlias}, ${deletedAlias}) || ' (deleted)'
+                  ELSE COALESCE(${recordedAlias}, ${liveAlias}, 'Unlabelled key') END AS api_key,
              ${teamName} AS team_id, l.spend, l.prompt_tokens, l.completion_tokens,
              l.total_tokens, l.end_user, l.request_id, l.call_type
       ${from} ORDER BY l."startTime" DESC, l.request_id DESC
@@ -99,12 +116,14 @@ export class SqlStats {
                date_trunc(${parameter(bucket)}, l."startTime" + interval '${shift} hours') AS period,
                ${modelName} AS model, ${parentKey} AS key_id,
                ${teamId} AS team_id, ${recordedAlias} AS recorded_alias,
-               ${liveAlias} AS live_alias, ${teamName} AS team_alias,
+               ${liveAlias} AS live_alias, ${deletedAlias} AS deleted_alias, ${teamName} AS team_alias,
                l.spend, l.prompt_tokens, l.completion_tokens, l.total_tokens
         ${from}
       )
       SELECT model, key_id, team_id, COALESCE(model, key_id, team_id) AS id,
-             CASE WHEN key_id IS NOT NULL THEN COALESCE(max(recorded_alias), max(live_alias), 'Unlabelled key')
+             CASE WHEN key_id IS NOT NULL THEN
+                    COALESCE(max(recorded_alias), max(live_alias), max(deleted_alias), 'Unlabelled key')
+                      || CASE WHEN max(deleted_alias) IS NOT NULL AND max(live_alias) IS NULL THEN ' (deleted)' ELSE '' END
                   WHEN team_id IS NOT NULL THEN max(team_alias) ELSE model END AS name,
              to_char(period, 'YYYY-MM-DD"T"HH24:MI:SS') AS period,
              COALESCE(sum(spend), 0) AS spend, count(*)::int AS requests,
