@@ -67,3 +67,17 @@ def test_validate_catalog_rejects_gaps_between_ranges():
         assert "leaves a gap" in str(exc)
     else:
         raise AssertionError("expected validation failure")
+
+
+def test_model_capabilities_follow_catalog_and_default_to_false():
+    catalog = json.loads(json.dumps(CATALOG))
+    catalog["models"][0]["capabilities"] = {"toolCalling": True}
+    catalog["models"][0]["modalities"]["input"].append("image")
+    del catalog["models"][1]["modalities"]
+    catalog["models"][1].pop("capabilities", None)
+
+    supported, unspecified = [entry["model_info"] for entry in model_entries(catalog)]
+    for info, expected in [(supported, True), (unspecified, False)]:
+        assert info["supports_function_calling"] is expected
+        assert info["supports_vision"] is expected
+        assert info["huawei_maas"]["supports_vision"] is expected

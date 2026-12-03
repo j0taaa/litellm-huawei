@@ -11,6 +11,8 @@ type PriceRange = {
 type CatalogModel = {
   id: string;
   name: string;
+  capabilities?: { toolCalling?: boolean };
+  modalities?: { input?: string[] };
   pricing: {
     input: PriceRange[];
     output: PriceRange[];
@@ -124,6 +126,7 @@ export function modelEntries(catalog: HuaweiCatalog) {
       output_cost_per_token: outputPrice / 1_000_000
     };
     const tiered = model.pricing.input.length > 1 || model.pricing.output.length > 1;
+    const supportsVision = model.modalities?.input?.includes("image") ?? false;
     return {
       model_name: model.id,
       litellm_params: {
@@ -142,7 +145,8 @@ export function modelEntries(catalog: HuaweiCatalog) {
         max_output_tokens: model.limits.maxOutputTokens,
         ...costPerToken,
         supports_system_messages: true,
-        supports_function_calling: false,
+        supports_function_calling: model.capabilities?.toolCalling === true,
+        supports_vision: supportsVision,
         huawei_maas: {
           name: model.name,
           id: model.id,
@@ -151,7 +155,7 @@ export function modelEntries(catalog: HuaweiCatalog) {
           pricing_unit: catalog.pricingUnit || "1M tokens",
           currency: catalog.currency || "USD",
           tiered_pricing: tiered,
-          supports_vision: false,
+          supports_vision: supportsVision,
           pricing: model.pricing
         }
       }

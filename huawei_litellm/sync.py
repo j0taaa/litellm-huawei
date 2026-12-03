@@ -30,7 +30,9 @@ def sync(
 ) -> None:
     catalog = load_catalog(catalog_source)
     validate_catalog(catalog)
-    config = render_litellm_config(catalog)
+    config = render_litellm_config(
+        catalog, trusted_proxy_ranges=os.environ.get("TRUSTED_PROXY_RANGES", "")
+    )
     write_atomic(config_path, dump_json_yaml(config))
     write_atomic(catalog_path, json.dumps(catalog, indent=2, sort_keys=False) + "\n")
     write_atomic(seed_path, json.dumps(model_entries(catalog), indent=2, sort_keys=False) + "\n")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from ipaddress import ip_network
 from typing import Any
 
 from huawei_litellm.catalog import openai_base_url, validate_catalog
@@ -23,6 +24,9 @@ def model_entries(catalog: dict[str, Any]) -> list[dict[str, Any]]:
         }
         tiered = len(model["pricing"]["input"]) > 1 or len(model["pricing"]["output"]) > 1
 
+        supports_vision = "image" in (model.get("modalities") or {}).get("input", [])
+        supports_function_calling = (model.get("capabilities") or {}).get("toolCalling") is True
+
         model_list.append(
             {
                 "model_name": model_id,
@@ -42,7 +46,8 @@ def model_entries(catalog: dict[str, Any]) -> list[dict[str, Any]]:
                     "max_output_tokens": limits["maxOutputTokens"],
                     **cost_per_token,
                     "supports_system_messages": True,
-                    "supports_function_calling": False,
+                    "supports_function_calling": supports_function_calling,
+                    "supports_vision": supports_vision,
                     "huawei_maas": {
                         "name": model["name"],
                         "id": model_id,
@@ -51,7 +56,7 @@ def model_entries(catalog: dict[str, Any]) -> list[dict[str, Any]]:
                         "pricing_unit": catalog.get("pricingUnit", "1M tokens"),
                         "currency": catalog.get("currency", "USD"),
                         "tiered_pricing": tiered,
-                        "supports_vision": False,
+                        "supports_vision": supports_vision,
                         "pricing": model["pricing"],
                     },
                 },
@@ -61,8 +66,13 @@ def model_entries(catalog: dict[str, Any]) -> list[dict[str, Any]]:
     return model_list
 
 
-def render_litellm_config(catalog: dict[str, Any], master_key_env: str = "LITELLM_MASTER_KEY") -> dict[str, Any]:
+def render_litellm_config(
+    catalog: dict[str, Any],
+    master_key_env: str = "LITELLM_MASTER_KEY",
+    trusted_proxy_ranges: str = "",
+) -> dict[str, Any]:
     validate_catalog(catalog)
+    proxy_ranges = [str(ip_network(cidr.strip())) for cidr in trusted_proxy_ranges.split(",") if cidr.strip()]
     return {
         "model_list": [],
         "litellm_settings": {
@@ -73,6 +83,7 @@ def render_litellm_config(catalog: dict[str, Any], master_key_env: str = "LITELL
         "general_settings": {
             "master_key": f"os.environ/{master_key_env}",
             "database_url": "os.environ/DATABASE_URL",
+            "trusted_proxy_ranges": proxy_ranges,
         },
     }
 

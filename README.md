@@ -1,10 +1,10 @@
 # Huawei LiteLLM UI
 
-Self-hosted LiteLLM environment and simpler management UI for Huawei Cloud MaaS. It fetches the MaaS model catalog from `https://catalog.hwctools.site/models`, generates LiteLLM model config, stores LiteLLM state in Postgres, and adds a custom callback that computes exact Huawei tiered token costs for models such as `glm-5.1`.
+Self-hosted LiteLLM environment and simpler management UI for Huawei Cloud MaaS. It fetches the MaaS model catalog from `https://catalog.hwctools.site/models`, generates LiteLLM model config, stores LiteLLM state in Postgres, and adds a custom callback that calculates Huawei token costs using the catalog.
 
 ## Quick Start
 
-The [self-hosting tutorial](https://litellm.hwctools.site/) provides a source archive with LiteLLM v1.112.1. From a checkout, populate `.env` with your Huawei API key and generated API, encryption, and database secrets. Set the dashboard password before starting the stack:
+The [self-hosting tutorial](https://litellm.hwctools.site/) provides a source archive with LiteLLM v1.112.1. From a checkout, populate `.env` with your Huawei API key and independent API, encryption, database, and UI session secrets. Set the dashboard password before starting the stack:
 
 ```sh
 chmod 600 .env
@@ -21,7 +21,7 @@ cd huawei-litellm-ui
 docker compose up -d
 ```
 
-The installer asks for the Huawei MaaS API key and creates `.env` for you. It generates secure defaults for the LiteLLM master key, LiteLLM salt key, and Postgres password unless you provide them. For prompts with a value shown in brackets, press Enter to accept the default.
+The installer asks for the Huawei MaaS API key and creates `.env` for you. It generates secure defaults for the LiteLLM master key, LiteLLM salt key, Postgres password, and UI session secret unless you provide them. It asks for a dashboard password of at least 12 characters using hidden input. For non-interactive installation, supply `HUAWEI_MAAS_API_KEY` and `UI_PASSWORD` in the environment.
 
 LiteLLM will listen on `http://localhost:4000` by default. Huawei LiteLLM UI listens on `http://localhost:3002`.
 
@@ -63,23 +63,23 @@ Required:
 - `HUAWEI_MAAS_API_KEY`: Huawei MaaS API key sent upstream.
 - `LITELLM_SALT_KEY`: stable secret used by LiteLLM to encrypt/decrypt stored credentials. Set it once before adding models or keys.
 
-Recommended:
-
 - `LITELLM_MASTER_KEY`: key clients use when calling this LiteLLM proxy.
-- `POSTGRES_PASSWORD`: strong Postgres password.
+- `POSTGRES_PASSWORD`: strong Postgres password. Generate a URI-safe value with `openssl rand -hex 24`.
+- `UI_SESSION_SECRET`: independent key used to sign sessions in the Huawei dashboard.
+- `UI_PASSWORD`: shared password for both dashboards. Set a password of at least 12 characters with `./scripts/set-admin-password.sh --prepare` before the first start. Omit `--prepare` to recreate the proxy after updating the password.
 
 Optional:
 
-- `HOST_BIND`: host address for both published ports. Use `127.0.0.1` for local access.
+- `HOST_BIND`: host address for both published ports, default `127.0.0.1`.
 - `HOST_PORT`: local host port, default `4000`.
-- `UI_USERNAME`, `UI_PASSWORD`: credentials shared by both dashboards. The username defaults to `admin`. Set a dedicated password with `./scripts/set-admin-password.sh`, which applies it by recreating the proxy. The master key is used for dashboard login when no password is configured.
+- `UI_USERNAME`: username for both dashboards, default `admin`.
 - `CATALOG_URL`: catalog source, default `https://catalog.hwctools.site/models`.
 - `LITELLM_LOG`: LiteLLM log level, default `INFO`.
 - `HUAWEI_TOKEN_BUDGET_DEFAULT_COMPLETION_RESERVE`: estimated completion-token reservation when a request does not set `max_tokens`, default `4096`.
 - `HUAWEI_TOKEN_BUDGET_RESERVATION_TTL_SECONDS`: cleanup age for stale in-flight token reservations, default `3600`.
 - `POSTGRES_DB`, `POSTGRES_USER`: Postgres database/user names.
 - `VITE_LITELLM_UI_URL`: public URL for the dashboard link to the LiteLLM admin UI. Set it before building the dashboard when the admin UI is hosted on a separate domain.
-- `UI_PORT`, `UI_BODY_LIMIT_MB`, `UI_SESSION_SECRET`, `UI_SECURE_COOKIES`: simple UI bind port, maximum JSON request size for image tests, and session cookie settings.
+- `UI_PORT`, `UI_BODY_LIMIT_MB`, `UI_SECURE_COOKIES`: simple UI bind port, maximum JSON request size for image tests, and session cookie settings.
 
 ## Key Access Schedules
 

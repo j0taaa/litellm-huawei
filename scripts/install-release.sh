@@ -55,14 +55,12 @@ prompt_secret() {
     printf '%s: ' "$prompt_label" >/dev/tty
   fi
 
-  old_stty="$(stty -g </dev/tty 2>/dev/null || true)"
-  stty -echo </dev/tty 2>/dev/null || true
+  old_stty="$(stty -g </dev/tty)" || return 1
+  trap 'stty "$old_stty" </dev/tty; exit 1' HUP INT TERM
+  stty -echo </dev/tty || return 1
   IFS= read -r reply </dev/tty || reply=""
-  if [ -n "$old_stty" ]; then
-    stty "$old_stty" </dev/tty 2>/dev/null || true
-  else
-    stty echo </dev/tty 2>/dev/null || true
-  fi
+  stty "$old_stty" </dev/tty
+  trap - HUP INT TERM
   printf '\n' >/dev/tty
 
   if [ -n "$reply" ]; then
@@ -75,9 +73,11 @@ prompt_secret() {
 prompt_required_secret() {
   prompt_label="$1"
 
+  min_length="$2"
+
   while true; do
-    value="$(prompt_secret "$prompt_label")"
-    if [ -n "$value" ]; then
+    value="$(prompt_secret "$prompt_label")" || return 1
+    if [ "${#value}" -ge "$min_length" ]; then
       printf '%s' "$value"
       return
     fi
@@ -85,14 +85,13 @@ prompt_required_secret() {
       printf '%s' "$value"
       return
     fi
-    printf '%s is required.\n' "$prompt_label" >/dev/tty
+    printf '%s must be at least %s characters.\n' "$prompt_label" "$min_length" >/dev/tty
   done
 }
 
 require_value() {
-  name="$1"
-  value="$2"
-  message="$3"
+  value="$1"
+  message="$2"
 
   if [ -n "$value" ]; then
     return
@@ -102,11 +101,21 @@ require_value() {
   exit 1
 }
 
+# Docker Compose expands dollar signs inside double-quoted .env values.
+compose_quote() {
+  printf '"'
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/$$/g'
+  printf '"'
+}
+
 write_env_file() {
   maas_key="${HUAWEI_MAAS_API_KEY:-}"
   master_key="${LITELLM_MASTER_KEY:-}"
   salt_key="${LITELLM_SALT_KEY:-}"
   postgres_password="${POSTGRES_PASSWORD:-}"
+  ui_session_secret="${UI_SESSION_SECRET:-}"
+  ui_password="${UI_PASSWORD:-}"
+  host_bind="${HOST_BIND:-127.0.0.1}"
   host_port="${HOST_PORT:-4000}"
   ui_port="${UI_PORT:-3002}"
   ui_body_limit_mb="${UI_BODY_LIMIT_MB:-25}"
@@ -118,9 +127,9 @@ write_env_file() {
   image_tag="${IMAGE_TAG:-}"
 
   if [ -z "$maas_key" ]; then
-    maas_key="$(prompt_required_secret "Huawei MaaS API key")"
+    maas_key="$(prompt_required_secret "Huawei MaaS API key" 1)"
   fi
-  require_value "HUAWEI_MAAS_API_KEY" "$maas_key" "HUAWEI_MAAS_API_KEY is required. Re-run in a terminal or set it before running the installer."
+  require_value "$maas_key" "HUAWEI_MAAS_API_KEY is required. Re-run in a terminal or set it before running the installer."
 
   if [ -z "$master_key" ]; then
     master_key="$(prompt_secret "LiteLLM master key" "sk-$(random_secret)")"
@@ -134,6 +143,19 @@ write_env_file() {
     postgres_password="$(prompt_secret "Postgres password" "$(random_secret)")"
   fi
 
+  if [ -z "$ui_session_secret" ]; then
+    ui_session_secret="$(random_secret)"
+  fi
+
+  if [ -z "$ui_password" ]; then
+    ui_password="$(prompt_required_secret "Dashboard admin password" 12)"
+  fi
+  if [ "${#ui_password}" -lt 12 ] || printf '%s' "$ui_password" | LC_ALL=C grep -q '[[:cntrl:]]' ||
+    [ "$(printf '%s' "$ui_password" | wc -l)" -ne 0 ]; then
+    printf '%s\n' 'Set UI_PASSWORD to a password of at least 12 characters on a single line, or re-run in a terminal.' >&2
+    exit 1
+  fi
+
   host_port="$(prompt "LiteLLM API host port" "$host_port")"
   ui_port="$(prompt "Huawei LiteLLM UI host port" "$ui_port")"
   ui_body_limit_mb="$(prompt "Huawei LiteLLM UI request body limit in MB" "$ui_body_limit_mb")"
@@ -145,11 +167,15 @@ write_env_file() {
   image_tag="$(prompt "Container image tag" "${image_tag:-latest}")"
 
   cat > .env <<EOF
-HUAWEI_MAAS_API_KEY=$maas_key
-LITELLM_MASTER_KEY=$master_key
-LITELLM_SALT_KEY=$salt_key
-POSTGRES_PASSWORD=$postgres_password
+HUAWEI_MAAS_API_KEY=$(compose_quote "$maas_key")
+LITELLM_MASTER_KEY=$(compose_quote "$master_key")
+LITELLM_SALT_KEY=$(compose_quote "$salt_key")
+POSTGRES_PASSWORD=$(compose_quote "$postgres_password")
 
+UI_SESSION_SECRET=$(compose_quote "$ui_session_secret")
+UI_PASSWORD=$(compose_quote "$ui_password")
+
+HOST_BIND=$host_bind
 HOST_PORT=$host_port
 UI_PORT=$ui_port
 UI_BODY_LIMIT_MB=$ui_body_limit_mb

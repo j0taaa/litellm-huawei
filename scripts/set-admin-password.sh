@@ -39,15 +39,16 @@ import tempfile
 from pathlib import Path
 
 password = sys.stdin.read()
-if not password or any(ord(char) < 32 for char in password):
-    sys.exit("Enter a nonempty password on a single line.")
+if len(password) < 12 or any(ord(char) < 32 for char in password):
+    sys.exit("Enter a password of at least 12 characters on a single line.")
 
 env = Path(".env")
-config = env.read_text()
-config = re.sub(r"(?m)^[ \t]*(?:export[ \t]+)?UI_PASSWORD[ \t]*=.*(?:\n|$)", "", config)
-encoded = json.dumps(password, ensure_ascii=False).replace("$", r"\$")
-with tempfile.NamedTemporaryFile(mode="w", dir=env.parent, delete=False) as out:
-    out.write(config.rstrip("\n") + "\nUI_PASSWORD=" + encoded + "\n")
+config = env.read_bytes()
+config = re.sub(rb"(?m)^[ \t]*(?:export[ \t]+)?UI_PASSWORD[ \t]*=.*(?:\n|$)", b"", config)
+encoded = json.dumps(password, ensure_ascii=False).replace("$", "$$")
+with tempfile.NamedTemporaryFile(mode="wb", dir=env.parent, delete=False) as out:
+    out.write(config + (b"\n" if config and not config.endswith(b"\n") else b""))
+    out.write(("UI_PASSWORD=" + encoded + "\n").encode())
 os.replace(out.name, env)
 '
 unset password UI_PASSWORD

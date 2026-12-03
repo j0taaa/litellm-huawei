@@ -63,6 +63,27 @@ describe("model catalog sync", () => {
     });
   });
 
+  it("uses catalog capability flags and defaults missing capabilities to false", () => {
+    const [supported, unspecified] = modelEntries({
+      ...catalog,
+      models: [
+        { ...catalog.models[0], capabilities: { toolCalling: true }, modalities: { input: ["text", "image"] } },
+        catalog.models[1]
+      ]
+    });
+
+    expect(supported.model_info).toMatchObject({
+      supports_function_calling: true,
+      supports_vision: true,
+      huawei_maas: { supports_vision: true }
+    });
+    expect(unspecified.model_info).toMatchObject({
+      supports_function_calling: false,
+      supports_vision: false,
+      huawei_maas: { supports_vision: false }
+    });
+  });
+
   it("rejects overlapping price ranges", () => {
     const invalid = structuredClone(catalog);
     invalid.models[1].pricing.input[1].start = 100;
