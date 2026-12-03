@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { CalendarClock, Pencil, Plus, Power, RefreshCcw, Trash2, Users } from "lucide-react";
 import type { ModelInfo, PromptPolicy, PromptSkill, SearchTool, TeamRow } from "../../shared/types";
-import { api, useResource } from "../api";
-import { EmptyState, Header, Modal, StatusBadge } from "../components";
+import { api, messageFor, useResource } from "../api";
+import { EmptyState, Header, ResourceError, Modal, StatusBadge } from "../components";
 import { defaultTeamForm, teamFormFromRow, teamPayload, timezones, weekDays } from "../form-state";
 import { ImageAnalysisControls } from "../image-analysis-controls";
 import type { DurationUnit, TeamFormState } from "../types";
@@ -10,7 +10,9 @@ import { currency, toggleValue } from "../utils";
 import { WebSearchControls } from "../web-search-controls";
 
 export function TeamsPage() {
-  const { data, loading, reload } = useResource<TeamRow[] | { teams?: TeamRow[]; data?: TeamRow[] }>("/api/teams");
+  const [mutationError, setMutationError] = useState("");
+  const [deleting, setDeleting] = useState(false);
+  const { data, loading, error: loadError, reload } = useResource<TeamRow[] | { teams?: TeamRow[]; data?: TeamRow[] }>("/api/teams");
   const models = useResource<{ data?: ModelInfo[] }>("/api/models");
   const policiesResource = useResource<{ policies: PromptPolicy[] }>("/api/prompt-policies");
   const skillsResource = useResource<{ skills: PromptSkill[] }>("/api/skills");
@@ -29,6 +31,7 @@ export function TeamsPage() {
 
   async function submitTeam(event: React.FormEvent) {
     event.preventDefault();
+    setMutationError("");
     setSaving(true);
     try {
       const payload = teamPayload(form, Boolean(editingTeam));
@@ -39,33 +42,49 @@ export function TeamsPage() {
       }
       closeTeamModal();
       reload();
+    } catch (failure) {
+      setMutationError(messageFor(failure));
     } finally {
       setSaving(false);
     }
   }
 
-  async function deleteTeam(teamId: string) {
-    await api(`/api/teams/${encodeURIComponent(teamId)}`, { method: "DELETE" });
-    reload();
+  async function deleteTeam(team: TeamRow) {
+    if (deleting || !window.confirm(`Delete team "${team.team_alias || team.team_id}"?`)) return;
+    setMutationError("");
+    setDeleting(true);
+    try {
+      await api(`/api/teams/${encodeURIComponent(team.team_id)}`, { method: "DELETE" });
+      reload();
+    } catch (failure) {
+      setMutationError(messageFor(failure));
+    } finally {
+      setDeleting(false);
+    }
   }
 
   async function toggleTeamActive(team: TeamRow) {
     setTogglingTeam(team.team_id);
+    setMutationError("");
     try {
       await api(`/api/teams/${encodeURIComponent(team.team_id)}`, { method: "PATCH", body: { blocked: !Boolean(team.blocked) } });
       reload();
+    } catch (failure) {
+      setMutationError(messageFor(failure));
     } finally {
       setTogglingTeam("");
     }
   }
 
   function openCreateTeam() {
+    setMutationError("");
     setEditingTeam(null);
     setForm(defaultTeamForm);
     setModalOpen(true);
   }
 
   function openEditTeam(team: TeamRow) {
+    setMutationError("");
     setEditingTeam(team);
     setForm(teamFormFromRow(team, policies, skills));
     setModalOpen(true);
@@ -99,12 +118,14 @@ export function TeamsPage() {
   return (
     <section>
       <Header icon={<Users size={22} />} title="Teams" tone="violet" action={<div className="header-actions"><button className="secondary" onClick={reload}><RefreshCcw size={16} /> Refresh</button><button className="primary" onClick={openCreateTeam}><Plus size={16} /> Create team</button></div>} />
+      {mutationError && !modalOpen && <div className="error" role="alert">{mutationError}</div>}
       {modalOpen ? (
         <Modal title={editingTeam ? "Edit team" : "Create team"} onClose={closeTeamModal}>
           <form className="modal-form" onSubmit={submitTeam}>
+            {mutationError && <div className="error wide-field" role="alert">{mutationError}</div>}
             <label>Alias<input placeholder="Platform team" value={form.team_alias} onChange={(e) => setForm({ ...form, team_alias: e.target.value })} /></label>
             {editingTeam ? <label className="toggle-row"><input type="checkbox" checked={form.blocked} onChange={(e) => setForm({ ...form, blocked: e.target.checked })} /> <span>Block team</span></label> : null}
-            <label>Budget USD<input placeholder="Optional" value={form.max_budget} onChange={(e) => setForm({ ...form, max_budget: e.target.value })} /></label>
+            <label>Budget USD<input type="number" min="0" step="any" placeholder="Optional" value={form.max_budget} onChange={(e) => setForm({ ...form, max_budget: e.target.value })} /></label>
             <div className="expiration-field">
               <label className="toggle-row"><input type="checkbox" checked={form.resetBudget} onChange={(e) => setForm({ ...form, resetBudget: e.target.checked })} /> <span>Reset budget</span></label>
               {form.resetBudget ? (
@@ -221,24 +242,24 @@ export function TeamsPage() {
           </form>
         </Modal>
       ) : null}
-      {loading ? <EmptyState text="Loading teams" /> : (
+      {loadError ? <ResourceError error={loadError} retry={reload} /> : loading ? <EmptyState text="Loading teams" /> : (
         <table>
           <thead><tr><th>Alias</th><th>ID</th><th>Models</th><th>Spend</th><th>Budget</th><th>RPM</th><th>TPM</th><th>Status</th><th></th></tr></thead>
           <tbody>{teams.map((team) => (
             <tr key={team.team_id}>
-              <td>{team.team_alias || "-"}</td>
-              <td><code>{team.team_id}</code></td>
-              <td>{team.models?.length ? team.models.join(", ") : "All"}</td>
-              <td>{currency(team.spend || 0)}</td>
-              <td>{team.max_budget ? currency(team.max_budget) : "-"}</td>
-              <td>{team.rpm_limit || "-"}</td>
-              <td>{team.tpm_limit || "-"}</td>
-              <td><StatusBadge blocked={Boolean(team.blocked)} /></td>
-              <td>
+              <td data-label="Alias">{team.team_alias || "-"}</td>
+              <td data-label="ID"><code>{team.team_id}</code></td>
+              <td data-label="Models">{team.models?.length ? team.models.join(", ") : "All"}</td>
+              <td data-label="Spend">{currency(team.spend || 0)}</td>
+              <td data-label="Budget">{team.max_budget != null ? currency(team.max_budget) : "-"}</td>
+              <td data-label="RPM">{team.rpm_limit ?? "-"}</td>
+              <td data-label="TPM">{team.tpm_limit ?? "-"}</td>
+              <td data-label="Status"><StatusBadge blocked={Boolean(team.blocked)} /></td>
+              <td data-label="Actions">
                 <div className="row-actions">
-                  <button className="icon" onClick={() => openEditTeam(team)} title="Edit team"><Pencil size={16} /></button>
+                  <button className="icon" aria-label="Edit team" onClick={() => openEditTeam(team)} title="Edit team"><Pencil size={16} /></button>
                   <button className="icon" onClick={() => toggleTeamActive(team)} title={team.blocked ? "Activate team" : "Deactivate team"} aria-label={team.blocked ? "Activate team" : "Deactivate team"} disabled={togglingTeam === team.team_id}><Power size={16} /></button>
-                  <button className="icon danger" onClick={() => deleteTeam(team.team_id)} title="Delete team"><Trash2 size={16} /></button>
+                  <button className="icon danger" aria-label="Delete team" onClick={() => deleteTeam(team)} title="Delete team" disabled={deleting}><Trash2 size={16} /></button>
                 </div>
               </td>
             </tr>

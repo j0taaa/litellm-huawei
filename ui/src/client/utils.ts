@@ -29,8 +29,11 @@ export function mask(value?: string | null): string {
   return value.length > 12 ? `${value.slice(0, 6)}...${value.slice(-4)}` : value;
 }
 
+const usd = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
+const preciseUsd = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 8 });
+
 export function currency(value: number): string {
-  return `$${value.toFixed(value < 1 ? 6 : 2)}`;
+  return (value !== 0 && Math.abs(value) < 1 ? preciseUsd : usd).format(value);
 }
 
 export function perMillion(value?: number): string {

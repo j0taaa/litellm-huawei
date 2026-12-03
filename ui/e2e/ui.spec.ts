@@ -1,9 +1,18 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 function expectedLiteLLMUiUrl(pageUrl: string): string {
   const url = new URL(pageUrl);
   return `${url.protocol}//${url.hostname}:4000/ui/`;
 }
+
+async function openMenu(page: Page) {
+  const menu = page.getByRole("button", { name: "Open navigation" });
+  if (await menu.isVisible()) await menu.click();
+}
+
+test.beforeEach(async ({ page }) => {
+  page.on("dialog", (dialog) => dialog.accept());
+});
 
 test("login and navigate main MaaS UI pages", async ({ page }) => {
   await page.goto("/stats");
@@ -15,8 +24,10 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Stats" })).toBeVisible();
   await expect(page).toHaveURL(/\/stats$/);
   await expect(page.locator(".metric").filter({ hasText: "Models" })).toBeVisible();
+  await openMenu(page);
+  const runtime = await (await page.request.get("/api/config")).json();
   const litellmUi = page.getByRole("link", { name: "LiteLLM UI" });
-  await expect(litellmUi).toHaveAttribute("href", expectedLiteLLMUiUrl(page.url()));
+  await expect(litellmUi).toHaveAttribute("href", runtime.litellmUiUrl || expectedLiteLLMUiUrl(page.url()));
   await expect(litellmUi).toHaveAttribute("target", "_blank");
 
   let createPayload: Record<string, any> | undefined;
@@ -145,7 +156,8 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
     }
     if (method === "POST") {
       policyCreatePayload = route.request().postDataJSON();
-      const policy = { id: "policy-safe", ...policyCreatePayload, assignments: [] };
+      policyAssignmentsPayload = { assignments: policyCreatePayload?.assignments };
+      const policy = { id: "policy-safe", ...policyCreatePayload };
       policyList = { policies: [policy] };
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(policy) });
       return;
@@ -165,6 +177,7 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
       body: JSON.stringify({ search_tools: [{ search_tool_id: "search-tool-1", search_tool_name: "perplexity-search", litellm_params: { search_provider: "perplexity" }, is_from_config: false }] })
     });
   });
+  await openMenu(page);
   await page.getByRole("link", { name: "Keys" }).click();
   await expect(page.getByRole("heading", { name: "Keys" })).toBeVisible();
   await expect(page).toHaveURL(/\/keys$/);
@@ -298,7 +311,6 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
     rpm_limit: 120,
     tpm_limit: 1000,
     max_parallel_requests: 2,
-    blocked: false,
     models: ["deepseek-v4-flash"],
     metadata: {
       huawei_time_access: { timezone: "UTC", rules: [{ days: [1, 2], start: "10:00", end: "12:00" }] },
@@ -359,6 +371,7 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
     }
     await route.continue();
   });
+  await openMenu(page);
   await page.getByRole("link", { name: "Teams" }).click();
   await expect(page.getByRole("heading", { name: "Teams" })).toBeVisible();
   await expect(page).toHaveURL(/\/teams$/);
@@ -436,10 +449,11 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
     prompt_policy_ids: ["policy-cpf"]
   });
 
+  await openMenu(page);
   await page.getByRole("link", { name: "Models" }).click();
   await expect(page.getByRole("heading", { name: "Models" })).toBeVisible();
   await expect(page).toHaveURL(/\/models$/);
-  await expect(page.getByRole("cell", { name: "glm-test", exact: true })).toBeVisible();
+  await expect(page.locator("td[data-label=Name]").getByText("glm-test", { exact: true })).toBeVisible();
   await expect(page.getByRole("row", { name: /glm-test/ }).getByRole("cell", { name: "Huawei Cloud MaaS" })).toBeVisible();
   await page.getByRole("button", { name: "Sync catalog" }).click();
   await expect(page.getByText("Synced 1 Huawei MaaS models from the catalog.")).toBeVisible();
@@ -499,6 +513,7 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
   await page.getByRole("row", { name: /glm-test/ }).getByTitle("Delete model").click();
   await expect.poll(() => modelDeleteUrl).toContain("/api/models/model-glm-test");
 
+  await openMenu(page);
   await page.getByRole("link", { name: "Policies" }).click();
   await expect(page.getByRole("heading", { name: "Policies" })).toBeVisible();
   await expect(page).toHaveURL(/\/policies$/);
@@ -534,6 +549,7 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
       body: JSON.stringify({ choices: [{ message: { role: "assistant", content: "Test response from model" } }] })
     });
   });
+  await openMenu(page);
   await page.getByRole("link", { name: "Test" }).click();
   await expect(page.getByRole("heading", { name: "Test" })).toBeVisible();
   await expect(page).toHaveURL(/\/test$/);
@@ -557,12 +573,14 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
   });
   expect(testChatPayload).not.toHaveProperty("max_tokens");
   await promptBox.fill("Draft prompt");
+  await openMenu(page);
   await page.getByRole("link", { name: "Stats" }).click();
   await expect(page.getByRole("heading", { name: "Stats" })).toBeVisible();
+  await openMenu(page);
   await page.getByRole("link", { name: "Test" }).click();
   await expect(page.getByRole("heading", { name: "Test" })).toBeVisible();
   await expect(page.getByLabel("API key", { exact: true })).toHaveValue("hash-delete-test");
-  await expect(page.getByLabel("Bearer API key")).toHaveValue("sk-test-full");
+  await expect(page.getByLabel("Bearer API key")).toHaveValue("");
   await expect(page.getByLabel("Model")).toHaveValue("deepseek-v4-flash");
   await expect(page.getByText("Hello from the test tab")).toBeVisible();
   await expect(page.getByText("Test response from model")).toBeVisible();
@@ -570,7 +588,7 @@ test("login and navigate main MaaS UI pages", async ({ page }) => {
   await page.reload();
   await expect(page.getByRole("heading", { name: "Test" })).toBeVisible();
   await expect(page.getByLabel("API key", { exact: true })).toHaveValue("hash-delete-test");
-  await expect(page.getByLabel("Bearer API key")).toHaveValue("sk-test-full");
+  await expect(page.getByLabel("Bearer API key")).toHaveValue("");
   await expect(page.getByLabel("Model")).toHaveValue("deepseek-v4-flash");
   await expect(page.getByText("Test response from model")).toBeVisible();
   await expect(page.getByPlaceholder("Send a test prompt")).toHaveValue("Draft prompt");
@@ -660,7 +678,7 @@ test("manages LiteLLM search tools", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Search Tools" })).toBeVisible();
   await expect(page).toHaveURL(/\/search-tools$/);
   await expect(page.getByRole("cell", { name: "perplexity-search" })).toBeVisible();
-  await expect(page.getByRole("cell", { name: "Perplexity", exact: true })).toBeVisible();
+  await expect(page.getByText("Perplexity", { exact: true }).first()).toBeVisible();
   await expect(page.getByRole("row", { name: /config-search/ }).getByTitle("Edit search tool")).toBeDisabled();
   await expect(page.getByRole("row", { name: /config-search/ }).getByTitle("Delete search tool")).toBeDisabled();
 
@@ -725,10 +743,14 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
       { label: "06-12", start: "2026-06-12T00:00:00.000Z", spend: 0.8, requests: 8, prompt_tokens: 200, completion_tokens: 100, total_tokens: 300 }
     ],
     range: { timeframe: "7d", bucket: "day", start: "2026-06-11T00:00:00.000Z", end: "2026-06-12T23:00:00.000Z" },
+    recentTotal: recent.length,
     recent
   };
   await page.route("**/api/stats**", async (route) => {
-    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(summary) });
+    const pageNumber = Number(new URL(route.request().url()).searchParams.get("page") || 1);
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+      ...summary, recent: recent.slice((pageNumber - 1) * 10, pageNumber * 10)
+    }) });
   });
 
   await page.goto("/stats");
@@ -742,19 +764,19 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   await expect(page.getByRole("img", { name: "Spend over time" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Requests over time" })).toBeVisible();
   const usageOverTime = page.getByRole("region", { name: "Usage over time" });
-  await expect(usageOverTime.getByLabel("Timeframe")).toBeVisible();
+  await expect(usageOverTime.getByText("UTC")).toBeVisible();
   await usageOverTime.locator(".line-chart-point").first().hover();
   await expect(usageOverTime.locator(".line-chart-tooltip").first()).toBeVisible();
   await expect(page.getByRole("img", { name: "Spend by team" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Spend by model %" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Spend by key" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Requests by model" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", "/api/stats/export.csv");
+  await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/export\.csv\?[^"]*timeframe=/);
   await page.getByLabel("Timeframe").selectOption("30d");
   await expect(page.getByLabel("Group by")).toHaveValue("day");
-  await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", "/api/stats/export.csv");
+  await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/export\.csv\?[^"]*timeframe=/);
   await page.getByLabel("Group by").selectOption("week");
-  await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", "/api/stats/export.csv");
+  await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/export\.csv\?[^"]*timeframe=/);
   await expect(page.getByText("1-10 of 12")).toBeVisible();
   await expect(page.getByText("Page 1 of 2")).toBeVisible();
   await page.getByRole("button", { name: "Next" }).click();
@@ -766,7 +788,7 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   await expect(page.getByText("API key")).toBeVisible();
   await expect(page.locator(".detail-heading code")).toHaveText("key-a");
   await expect(page.getByRole("img", { name: "Key spend by model" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", "/api/stats/keys/key-a/export.csv");
+  await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/keys\/key-a\/export\.csv\?[^"]*timeframe=/);
   await expect(page.getByText("Recent key spend logs")).toBeVisible();
   await page.getByRole("button", { name: "Back to stats" }).click();
   await page.getByRole("button", { name: /team-a/ }).click();
@@ -776,7 +798,7 @@ test("opens key and team stats from stats breakdown with paginated logs", async 
   await expect(page.locator(".detail-heading code")).toHaveText("team-a");
   await expect(page.getByRole("img", { name: "Team spend by key" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Requests by model" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", "/api/stats/teams/team-a/export.csv");
+  await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute("href", /\/api\/stats\/teams\/team-a\/export\.csv\?[^"]*timeframe=/);
   await expect(page.getByText("Recent team spend logs")).toBeVisible();
 });
 
@@ -843,7 +865,7 @@ test("test page persists selected model and clears chat history", async ({ page 
   await page.reload();
   await expect(page.getByRole("heading", { name: "Test" })).toBeVisible();
   await expect(page.getByLabel("API key", { exact: true })).toHaveValue("hash-multi-model");
-  await expect(page.getByLabel("Bearer API key")).toHaveValue("sk-test-multi");
+  await expect(page.getByLabel("Bearer API key")).toHaveValue("");
   await expect(page.getByLabel("Model")).toHaveValue("glm-test");
   await expect(page.getByText("Persistent test response")).toBeVisible();
 

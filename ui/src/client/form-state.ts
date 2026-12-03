@@ -227,19 +227,18 @@ export function sharedLimitMetadata(form: KeyFormState | TeamFormState): Record<
 
 export function keyPayload(form: KeyFormState, mode: "create" | "edit" | "clone"): Record<string, unknown> {
   const editing = mode === "edit";
-  const cloning = mode === "clone";
   const metadata = sharedLimitMetadata(form);
   return clean({
     key_alias: form.key_alias || (editing ? null : undefined),
     team_id: form.team_id || (editing ? null : undefined),
-    duration: mode === "create" && form.expires ? `${form.durationAmount}${form.durationUnit}` : undefined,
+    duration: !editing && form.expires ? `${form.durationAmount}${form.durationUnit}` : undefined,
     max_budget: form.max_budget ? Number(form.max_budget) : (editing ? null : undefined),
     budget_duration: form.resetBudget ? `${form.budgetResetAmount}${form.budgetResetUnit}` : (editing ? null : undefined),
     rpm_limit: form.max_tps ? Math.ceil(Number(form.max_tps) * 60) : (editing ? null : undefined),
     tpm_limit: form.max_tpm ? Number(form.max_tpm) : (editing ? null : undefined),
     max_parallel_requests: form.max_parallel_requests ? Number(form.max_parallel_requests) : (editing ? null : undefined),
-    metadata: Object.keys(metadata).length ? metadata : (editing ? {} : undefined),
-    blocked: editing || cloning ? form.blocked : undefined,
+    metadata: editing ? { huawei_token_budget: null, huawei_time_access: null, huawei_web_search: null, huawei_image_support: null, ...metadata } : metadata,
+    blocked: editing ? form.blocked : undefined,
     models: form.models,
     prompt_policy_ids: form.policyIds,
     prompt_skill_ids: form.skillIds
@@ -255,7 +254,7 @@ export function teamPayload(form: TeamFormState, editing: boolean): Record<strin
     rpm_limit: form.max_tps ? Math.ceil(Number(form.max_tps) * 60) : (editing ? null : undefined),
     tpm_limit: form.max_tpm ? Number(form.max_tpm) : (editing ? null : undefined),
     max_parallel_requests: form.max_parallel_requests ? Number(form.max_parallel_requests) : (editing ? null : undefined),
-    metadata: Object.keys(metadata).length ? metadata : (editing ? {} : undefined),
+    metadata: editing ? { huawei_token_budget: null, huawei_time_access: null, huawei_web_search: null, huawei_image_support: null, ...metadata } : metadata,
     blocked: editing ? form.blocked : undefined,
     models: form.models,
     prompt_policy_ids: form.policyIds,
@@ -282,7 +281,7 @@ export function teamFormFromRow(row: TeamRow, policies: PromptPolicy[] = [], ski
     resetBudget: Boolean(row.budget_duration),
     budgetResetAmount: budgetDuration.amount,
     budgetResetUnit: budgetDuration.unit,
-    max_tps: row.rpm_limit ? String(row.rpm_limit / 60) : "",
+    max_tps: row.rpm_limit == null ? "" : String(row.rpm_limit / 60),
     max_tpm: row.tpm_limit == null ? "" : String(row.tpm_limit),
     max_parallel_requests: row.max_parallel_requests == null ? "" : String(row.max_parallel_requests),
     tokenBudget: tokenBudget.max_tokens != null,
@@ -327,13 +326,16 @@ export function keyFormFromRow(row: ApiKeyRow, policies: PromptPolicy[] = [], ke
   const accessEnd = typeof firstRule.end === "string" ? firstRule.end : defaultKeyForm.accessEnd;
   return {
     ...defaultKeyForm,
+    expires: Boolean(row.expires),
+    durationAmount: row.expires ? Math.max(1, Math.floor((Date.parse(row.expires) - Date.now()) / 1000)) : defaultKeyForm.durationAmount,
+    durationUnit: row.expires ? "s" : defaultKeyForm.durationUnit,
     key_alias: row.key_alias || "",
     team_id: row.team_id || "",
     max_budget: row.max_budget == null ? "" : String(row.max_budget),
     resetBudget: Boolean(row.budget_duration),
     budgetResetAmount: budgetDuration.amount,
     budgetResetUnit: budgetDuration.unit,
-    max_tps: row.rpm_limit ? String(row.rpm_limit / 60) : "",
+    max_tps: row.rpm_limit == null ? "" : String(row.rpm_limit / 60),
     max_tpm: row.tpm_limit == null ? "" : String(row.tpm_limit),
     max_parallel_requests: row.max_parallel_requests == null ? "" : String(row.max_parallel_requests),
     tokenBudget: tokenBudget.max_tokens != null,
@@ -406,8 +408,8 @@ export function modelFormFromInfo(model: ModelInfo): ModelFormState {
     model_name: model.model_name,
     upstream_model: model.litellm_params?.model || model.model_info?.key || model.model_name,
     custom_llm_provider: model.litellm_params?.custom_llm_provider || "openai",
-    api_base: model.litellm_params?.api_base || defaultModelForm.api_base,
-    api_key: model.litellm_params?.api_key || defaultModelForm.api_key,
+    api_base: model.litellm_params?.api_base || "",
+    api_key: "",
     display_name: huaweiMaaS?.name || model.model_name,
     max_input_tokens: model.model_info?.max_input_tokens == null ? "" : String(model.model_info.max_input_tokens),
     max_output_tokens: model.model_info?.max_output_tokens == null ? "" : String(model.model_info.max_output_tokens),
@@ -468,12 +470,12 @@ export function modelPayload(form: ModelFormState, existing: ModelInfo | null): 
   });
   return {
     model_name: form.model_name,
-    litellm_params: {
+    litellm_params: clean({
       model: form.upstream_model,
       custom_llm_provider: form.custom_llm_provider,
       api_base: form.api_base,
       api_key: form.api_key
-    },
+    }),
     model_info: modelInfo
   };
 }

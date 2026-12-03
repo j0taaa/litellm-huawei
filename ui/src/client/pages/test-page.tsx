@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ImagePlus, MessageSquare, Send, Trash2, X } from "lucide-react";
 import type { ApiKeyListRow, ModelInfo } from "../../shared/types";
-import { api, useResource } from "../api";
-import { EmptyState, Header } from "../components";
+import { api, messageFor, useKeys, useResource } from "../api";
+import { EmptyState, Header, Pagination, ResourceError } from "../components";
 import { keyIdentifier, normalizeKeyRow } from "../form-state";
 import type { TestChatMessage, TestImageAttachment } from "../types";
 import { chatResponseText } from "../utils";
@@ -11,44 +11,43 @@ const testPageStorageKey = "huawei-litellm-ui:test-page-state";
 
 type TestPageStoredState = {
   selectedKey: string;
-  apiKey: string;
   model: string;
   prompt: string;
   images: TestImageAttachment[];
   messages: TestChatMessage[];
 };
 
-export function TestPage() {
-  const keysResource = useResource<{ keys?: ApiKeyListRow[]; data?: ApiKeyListRow[] }>("/api/keys?page=1&size=100");
-  const modelsResource = useResource<{ data?: ModelInfo[] }>("/api/models");
-  const keys = keysResource.data?.keys || keysResource.data?.data || [];
-  const models = modelsResource.data?.data || [];
-  const initialState = useMemo(loadStoredTestPageState, []);
+export function TestPage({ accountId, isAdmin }: { accountId: string; isAdmin: boolean }) {
+  const storageKey = `${testPageStorageKey}:${encodeURIComponent(accountId)}`;
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState("");
+  const keysResource = useKeys(page, search);
+  const modelsResource = useResource<{ data?: ModelInfo[] }>(isAdmin ? "/api/models" : "/api/test/models");
+  const keys = useMemo(() => keysResource.data?.keys || keysResource.data?.data || [], [keysResource.data]);
+  const models = useMemo(() => modelsResource.data?.data || [], [modelsResource.data]);
+  const initialState = useMemo(() => loadStoredTestPageState(storageKey), [storageKey]);
   const [selectedKey, setSelectedKey] = useState(initialState.selectedKey);
-  const [apiKey, setApiKey] = useState(initialState.apiKey);
+  const [selectedRow, setSelectedRow] = useState<ApiKeyListRow>();
+  const [apiKey, setApiKey] = useState("");
+  const [revealed, setRevealed] = useState(false);
   const [model, setModel] = useState(initialState.model);
   const [prompt, setPrompt] = useState(initialState.prompt);
   const [images, setImages] = useState<TestImageAttachment[]>(initialState.images);
   const [messages, setMessages] = useState<TestChatMessage[]>(initialState.messages);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
-  const selectedKeyRow = useMemo(() => keys.find((key) => keyIdentifier(key) === selectedKey), [keys, selectedKey]);
-  const allowedModelNames = useMemo(() => selectedKeyRow ? normalizeKeyRow(selectedKeyRow).models || [] : [], [selectedKeyRow]);
-  const allowedModels = useMemo(
-    () => allowedModelNames.length ? models.filter((item) => allowedModelNames.includes(item.model_name)) : models,
-    [allowedModelNames, models]
-  );
+  const transcript = useRef<HTMLDivElement>(null);
+  const selectedKeyRow = keys.find((key) => keyIdentifier(key) === selectedKey) ?? selectedRow;
+  const allowedModelNames = selectedKeyRow ? normalizeKeyRow(selectedKeyRow).models || [] : [];
+  const allowedModels = allowedModelNames.length && !allowedModelNames.some((name) => name === "*" || name === "all-proxy-models")
+    ? models.filter((item) => allowedModelNames.includes(item.model_name)) : models;
 
   useEffect(() => {
-    if (!keys.length) return;
-    const selectedExists = keys.some((key) => keyIdentifier(key) === selectedKey);
-    if (!selectedKey || !selectedExists) {
-      const first = keys[0];
-      const id = keyIdentifier(first);
-      setSelectedKey(id);
-      if (!apiKey || !selectedExists) setApiKey(usableBearerKey(first));
+    if (!selectedKey && keys[0]) {
+      setSelectedKey(keyIdentifier(keys[0]));
+      setSelectedRow(keys[0]);
     }
-  }, [apiKey, keys, selectedKey]);
+  }, [keys, selectedKey]);
 
   useEffect(() => {
     if (modelsResource.loading || !modelsResource.data) return;
@@ -62,24 +61,33 @@ export function TestPage() {
   }, [allowedModels, model, models.length, modelsResource.data, modelsResource.loading]);
 
   useEffect(() => {
-    saveStoredTestPageState({ selectedKey, apiKey, model, prompt, images, messages });
-  }, [apiKey, images, messages, model, prompt, selectedKey]);
+    saveStoredTestPageState(storageKey, { selectedKey, model, prompt, images, messages });
+  }, [images, messages, model, prompt, selectedKey, storageKey]);
+
+  useEffect(() => {
+    if (transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
+  }, [messages, error]);
 
   function selectKey(value: string) {
     setSelectedKey(value);
-    const row = keys.find((key) => keyIdentifier(key) === value);
-    setApiKey(row ? usableBearerKey(row) : "");
+    setSelectedRow(keys.find((key) => keyIdentifier(key) === value));
+    setApiKey("");
+    setRevealed(false);
   }
 
   async function attachImages(files: FileList | null) {
     if (!files?.length) return;
     const selected = Array.from(files).filter((file) => file.type.startsWith("image/"));
-    const attachments = await Promise.all(selected.map(async (file) => ({
-      id: `${file.name}-${file.size}-${crypto.randomUUID()}`,
-      name: file.name,
-      dataUrl: await fileToDataUrl(file)
-    })));
-    setImages((current) => [...current, ...attachments]);
+    try {
+      const attachments = await Promise.all(selected.map(async (file) => ({
+        id: `${file.name}-${file.size}-${crypto.randomUUID()}`,
+        name: file.name,
+        dataUrl: await fileToDataUrl(file)
+      })));
+      setImages((current) => [...current, ...attachments]);
+    } catch (failure) {
+      setError(messageFor(failure));
+    }
   }
 
   function removeImage(id: string) {
@@ -93,28 +101,23 @@ export function TestPage() {
 
   async function submitPrompt() {
     const content = prompt.trim();
-    if ((!content && !images.length) || !apiKey || !model) return;
-    const currentImages = images;
-    const displayContent = content || "Image-only prompt";
-    const nextMessages: TestChatMessage[] = [...messages, { role: "user", content: displayContent, imageCount: currentImages.length || undefined }];
+    if (sending || (!content && !images.length) || !apiKey || !model) return;
+    const nextMessages: TestChatMessage[] = [...messages, {
+      role: "user", content, images: images.length ? images : undefined
+    }];
     setMessages(nextMessages);
     setPrompt("");
     setImages([]);
     setSending(true);
     setError("");
     try {
-      const requestMessages = [
-        ...messages.map(({ role, content }) => ({ role, content })),
-        {
-          role: "user",
-          content: currentImages.length
-            ? [
-              ...(content ? [{ type: "text", text: content }] : []),
-              ...currentImages.map((image) => ({ type: "image_url", image_url: { url: image.dataUrl } }))
-            ]
-            : content
-        }
-      ];
+      const requestMessages = nextMessages.map(({ role, content: text, images: attached }) => ({
+        role,
+        content: attached?.length ? [
+          ...(text ? [{ type: "text", text }] : []),
+          ...attached.map((image) => ({ type: "image_url", image_url: { url: image.dataUrl } }))
+        ] : text
+      }));
       const result = await api<Record<string, unknown>>("/api/test/chat", {
         method: "POST",
         body: {
@@ -127,7 +130,9 @@ export function TestPage() {
     } catch (error) {
       const message = error instanceof Error ? error.message : "Request failed";
       setError(message);
-      setMessages([...nextMessages, { role: "assistant", content: `Error: ${message}` }]);
+      setMessages(messages);
+      setPrompt(content);
+      setImages(images);
     } finally {
       setSending(false);
     }
@@ -150,13 +155,17 @@ export function TestPage() {
         icon={<MessageSquare size={22} />}
         title="Test"
         tone="green"
-        action={<button className="secondary" onClick={clearChatHistory} disabled={!messages.length && !error}><Trash2 size={16} /> Clear chat</button>}
+        action={<button className="secondary" onClick={clearChatHistory} disabled={sending || (!messages.length && !error)}><Trash2 size={16} /> Clear chat</button>}
       />
       <div className="test-shell">
         <div className="test-controls">
-          <label>API key
+          <div className="key-picker">
+            <label>Search keys <input type="search" value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} /></label>
+            <label>API key
             <select aria-label="API key" value={selectedKey} onChange={(event) => selectKey(event.target.value)} disabled={keysResource.loading}>
               <option value="">{keysResource.loading ? "Loading keys" : "Select key"}</option>
+              {selectedKey && !keys.some((key) => keyIdentifier(key) === selectedKey) &&
+                <option value={selectedKey}>{selectedRow ? normalizeKeyRow(selectedRow).key_alias || "Selected key" : "Selected key"}</option>}
               {keys.map((rawKey, index) => {
                 const row = normalizeKeyRow(rawKey);
                 const id = keyIdentifier(rawKey);
@@ -164,9 +173,18 @@ export function TestPage() {
               })}
             </select>
           </label>
-          <label>Bearer API key
-            <input aria-label="Bearer API key" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="Paste the full sk-... key" />
-          </label>
+            {(keysResource.data?.total_pages ?? 1) > 1 &&
+              <Pagination page={page} pages={keysResource.data!.total_pages!} onPage={setPage} />}
+          </div>
+          <div className="key-picker">
+            <label>Bearer API key
+              <input type={revealed ? "text" : "password"} autoComplete="off" value={apiKey}
+                onChange={(event) => setApiKey(event.target.value)} placeholder="Paste the full sk-... key" />
+            </label>
+            <button type="button" className="secondary" aria-pressed={revealed} onClick={() => setRevealed(!revealed)}>
+              {revealed ? "Hide key" : "Reveal key"}
+            </button>
+          </div>
           <label>Model
             <select aria-label="Model" value={model} onChange={(event) => setModel(event.target.value)} disabled={modelsResource.loading}>
               <option value="">{modelsResource.loading ? "Loading models" : "Select model"}</option>
@@ -174,12 +192,14 @@ export function TestPage() {
             </select>
           </label>
         </div>
-        <div className="chat-window" aria-label="Chat transcript">
+        {keysResource.error && <ResourceError error={keysResource.error} retry={keysResource.reload} />}
+        {modelsResource.error && <ResourceError error={modelsResource.error} retry={modelsResource.reload} />}
+        <div ref={transcript} className="chat-window" aria-label="Chat transcript">
           {messages.length ? messages.map((message, index) => (
             <div className={`chat-message ${message.role}`} key={index}>
               <span>{message.role}</span>
-              <p>{message.content}</p>
-              {message.imageCount ? <small>{message.imageCount} image{message.imageCount === 1 ? "" : "s"} attached</small> : null}
+              <p>{message.content || "Image-only prompt"}</p>
+              {message.images?.length ? <small>{message.images.length} image{message.images.length === 1 ? "" : "s"} attached</small> : null}
             </div>
           )) : <EmptyState text="No test messages yet" />}
         </div>
@@ -193,7 +213,7 @@ export function TestPage() {
                   <div className="image-chip" key={image.id}>
                     <img src={image.dataUrl} alt={image.name} />
                     <span>{image.name}</span>
-                    <button type="button" className="icon" title="Remove image" onClick={() => removeImage(image.id)}><X size={14} /></button>
+                    <button type="button" className="icon" aria-label="Remove image" onClick={() => removeImage(image.id)}><X size={14} /></button>
                   </div>
                 ))}
               </div>
@@ -212,15 +232,14 @@ export function TestPage() {
   );
 }
 
-function loadStoredTestPageState(): TestPageStoredState {
-  const fallback: TestPageStoredState = { selectedKey: "", apiKey: "", model: "", prompt: "", images: [], messages: [] };
+function loadStoredTestPageState(storageKey: string): TestPageStoredState {
+  const fallback: TestPageStoredState = { selectedKey: "", model: "", prompt: "", images: [], messages: [] };
   try {
-    const raw = localStorage.getItem(testPageStorageKey);
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<TestPageStoredState>;
     return {
       selectedKey: typeof parsed.selectedKey === "string" ? parsed.selectedKey : "",
-      apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey : "",
       model: typeof parsed.model === "string" ? parsed.model : "",
       prompt: typeof parsed.prompt === "string" ? parsed.prompt : "",
       images: Array.isArray(parsed.images) ? parsed.images.filter(isTestImageAttachment) : [],
@@ -231,9 +250,9 @@ function loadStoredTestPageState(): TestPageStoredState {
   }
 }
 
-function saveStoredTestPageState(state: TestPageStoredState) {
+function saveStoredTestPageState(storageKey: string, state: TestPageStoredState) {
   try {
-    localStorage.setItem(testPageStorageKey, JSON.stringify(state));
+    localStorage.setItem(storageKey, JSON.stringify(state));
   } catch {
     // Large image attachments can exceed browser storage quotas; the current in-memory state still works.
   }
@@ -248,12 +267,8 @@ function isTestImageAttachment(value: unknown): value is TestImageAttachment {
 function isTestChatMessage(value: unknown): value is TestChatMessage {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Record<string, unknown>;
-  return ["user", "assistant", "system"].includes(String(candidate.role)) && typeof candidate.content === "string";
-}
-
-function usableBearerKey(row: ApiKeyListRow): string {
-  const key = normalizeKeyRow(row).api_key || normalizeKeyRow(row).key_name || normalizeKeyRow(row).token || "";
-  return typeof key === "string" && key.startsWith("sk-") && !key.includes("...") ? key : "";
+  return ["user", "assistant", "system"].includes(String(candidate.role)) && typeof candidate.content === "string" &&
+    (candidate.images === undefined || Array.isArray(candidate.images) && candidate.images.every(isTestImageAttachment));
 }
 
 function fileToDataUrl(file: File): Promise<string> {

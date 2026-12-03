@@ -2,6 +2,7 @@ export type SessionUser = {
   userId: string;
   userEmail?: string | null;
   userRole: string;
+  requiresPasswordChange?: boolean;
 };
 
 export type ApiKeyRow = {
@@ -11,6 +12,7 @@ export type ApiKeyRow = {
   key_name?: string | null;
   user_id?: string | null;
   team_id?: string | null;
+  team_alias?: string | null;
   models?: string[];
   metadata?: Record<string, unknown> | null;
   spend?: number;
@@ -41,6 +43,8 @@ export type TeamRow = {
 };
 
 export type ModelInfo = {
+  upstream_model?: string;
+  display_name?: string;
   model_name: string;
   litellm_params?: {
     model?: string;
@@ -110,16 +114,6 @@ export type PromptSkill = {
   enabled: boolean;
   instructions: string;
   assignments: PromptSkillAssignment[];
-};
-
-export type ImageSupportSettings = {
-  enabled: boolean;
-  openrouter_api_key_present: boolean;
-  openrouter_api_key_masked: string;
-  vision_model: string;
-  extraction_prompt: string;
-  max_tokens: number;
-  updated_at?: string | null;
 };
 
 export type SearchToolLiteLLMParams = {

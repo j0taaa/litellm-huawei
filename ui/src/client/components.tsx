@@ -1,18 +1,83 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { Activity, DollarSign, Download, RefreshCcw, ShieldCheck, Sparkles, TrendingUp, X } from "lucide-react";
 import type { StatsBreakdownRow, StatsTimeSeriesRow } from "../shared/types";
 import type { Tone } from "./types";
+import { ApiError, useKeys } from "./api";
+import { keyIdentifier, normalizeKeyRow } from "./form-state";
 import { currency, formatCell } from "./utils";
 
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+  const titleId = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const current = dialog.current!;
+    const opener = document.activeElement;
+    current.showModal();
+    current.querySelector<HTMLElement>("form input:not([type=checkbox]), form textarea, form select")?.focus();
+    return () => {
+      current.close();
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+    };
+  }, []);
+
   return (
-    <div className="modal-backdrop" role="presentation">
-      <div className="modal" role="dialog" aria-label={title}>
-        <div className="modal-head"><h2>{title}</h2><button className="icon" onClick={onClose} title="Close"><X size={18} /></button></div>
-        {children}
-      </div>
-    </div>
+    <dialog ref={dialog} className="modal" aria-modal="true" aria-labelledby={titleId}
+      onKeyDown={(event) => {
+        if (event.key !== "Tab") return;
+        const focusable = [...event.currentTarget.querySelectorAll<HTMLElement>(
+          'button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href]'
+        )].filter((element) => element.getClientRects().length);
+        const first = focusable[0];
+        const last = focusable.at(-1);
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+        if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+      }}
+      onCancel={(event) => { event.preventDefault(); onClose(); }}
+      onClick={(event) => {
+        if (event.target !== event.currentTarget) return;
+        const bounds = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < bounds.left || event.clientX > bounds.right ||
+            event.clientY < bounds.top || event.clientY > bounds.bottom) onClose();
+      }}>
+      <div className="modal-header"><h2 id={titleId}>{title}</h2><button type="button" className="icon" onClick={onClose} aria-label="Close"><X size={18} /></button></div>
+      {children}
+    </dialog>
   );
+}
+
+export function ResourceError({ error, retry }: { error: Error; retry: () => void }) {
+  return <div className="error" role="alert">
+    <p>{error instanceof ApiError && error.status === 403 ? "Access denied. " : ""}{error.message}</p>
+    {!(error instanceof ApiError && error.status === 403) && <button className="secondary" onClick={retry}>Retry</button>}
+  </div>;
+}
+
+export function Pagination({ page, pages, onPage }: { page: number; pages: number; onPage: (page: number) => void }) {
+  return <div className="pagination">
+    <button type="button" className="secondary" onClick={() => onPage(page - 1)} disabled={page <= 1}>Previous</button>
+    <span className="muted">Page {page} of {pages}</span>
+    <button type="button" className="secondary" onClick={() => onPage(page + 1)} disabled={page >= pages}>Next</button>
+  </div>;
+}
+
+export function KeyAssignments({ selected, onToggle }: { selected: string[]; onToggle: (id: string) => void }) {
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState("");
+  const resource = useKeys(page, search);
+  const keys = resource.data?.keys || resource.data?.data || [];
+  return <fieldset className="model-access">
+    <label>Search keys<input type="search" value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} /></label>
+    <small>{selected.length} selected across all pages</small>
+    {resource.error ? <ResourceError error={resource.error} retry={resource.reload} /> : resource.loading ? <p>Loading keys</p> :
+      <div className="model-checks">{keys.map((key) => {
+        const id = keyIdentifier(key);
+        return id && <label className="model-check" key={id}>
+          <input type="checkbox" checked={selected.includes(id)} onChange={() => onToggle(id)} />
+          <span>{normalizeKeyRow(key).key_alias || normalizeKeyRow(key).key_name || id}</span>
+        </label>;
+      })}</div>}
+    <Pagination page={page} pages={Math.max(1, resource.data?.total_pages ?? page)} onPage={setPage} />
+  </fieldset>;
 }
 
 export function Header({ icon, title, tone = "green", action }: { icon: React.ReactNode; title: string; tone?: Tone; action?: React.ReactNode }) {
@@ -53,20 +118,30 @@ const chartColors = ["#14745f", "#2563eb", "#d97706", "#7c3aed", "#e0526f", "#52
 export function StatsCharts({ spendTitle, spendRows, modelRows, keyRows }: { spendTitle: string; spendRows: StatsBreakdownRow[]; modelRows: StatsBreakdownRow[]; keyRows: StatsBreakdownRow[] }) {
   return (
     <div className="chart-grid">
-      <DonutChart title={spendTitle} rows={spendRows.slice(0, 6).map((row, index) => ({ ...row, color: chartColors[index % chartColors.length] }))} />
-      <DonutChart title="Spend by model %" rows={modelRows.slice(0, 6).map((row, index) => ({ ...row, color: chartColors[index % chartColors.length] }))} showPercent />
+      <DonutChart title={spendTitle} rows={donutRows(spendRows)} />
+      <DonutChart title="Spend by model %" rows={donutRows(modelRows)} showPercent />
       <SpendBarChart title="Spend by key" rows={keyRows.slice(0, 6)} color="#d97706" />
       <BarChart title="Requests by model" rows={modelRows.slice(0, 6)} color="#2563eb" />
     </div>
   );
 }
 
-export function UsageOverTimeCharts({ rows, controls }: { rows: StatsTimeSeriesRow[]; controls?: React.ReactNode }) {
+function donutRows(rows: StatsBreakdownRow[]) {
+  const visible = rows.slice(0, 6).map((row, index) => ({ ...row, color: chartColors[index] }));
+  if (rows.length > 6) visible.push({
+    id: "_other", name: "Other", color: "#a9b8b2",
+    spend: rows.slice(6).reduce((sum, row) => sum + row.spend, 0),
+    requests: rows.slice(6).reduce((sum, row) => sum + row.requests, 0)
+  });
+  return visible;
+}
+
+export function UsageOverTimeCharts({ rows, zone }: { rows: StatsTimeSeriesRow[]; zone: string }) {
   return (
     <section className="time-charts-section" aria-label="Usage over time">
       <div className="time-charts-head">
         <PanelTitle icon={<TrendingUp size={16} />} title="Usage over time" />
-        {controls ? <div className="time-charts-controls">{controls}</div> : null}
+        <span className="muted">{zone}</span>
       </div>
       <div className="chart-grid time-chart-grid">
         <LineChart title="Spend over time" rows={rows} valueKey="spend" color="#14745f" formatValue={currency} />
@@ -92,9 +167,11 @@ function LineChart({
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const width = 420;
   const height = 160;
-  const padding = { top: 14, right: 14, bottom: 30, left: 38 };
   const values = rows.map((row) => Number(row[valueKey]) || 0);
-  const max = Math.max(1, ...values);
+  const peak = values.reduce((max, value) => Math.max(max, value), 0);
+  const max = peak || 1;
+  const maxLabel = formatValue(peak);
+  const padding = { top: 14, right: 14, bottom: 30, left: Math.max(38, maxLabel.length * 7 + 12) };
   const points = rows.map((row, index) => {
     const x = rows.length <= 1 ? width / 2 : padding.left + (index / (rows.length - 1)) * (width - padding.left - padding.right);
     const y = padding.top + (1 - ((Number(row[valueKey]) || 0) / max)) * (height - padding.top - padding.bottom);
@@ -147,8 +224,8 @@ function LineChart({
           ) : null}
           <text x={padding.left} y={height - 8} className="line-chart-label">{rows[0]?.label}</text>
           <text x={width - padding.right} y={height - 8} textAnchor="end" className="line-chart-label">{rows[rows.length - 1]?.label}</text>
-          <text x="4" y={padding.top + 4} className="line-chart-label">{formatValue(max)}</text>
-          <text x="4" y={height - padding.bottom} className="line-chart-label">0</text>
+          <text x={padding.left - 6} y={padding.top + 4} textAnchor="end" className="line-chart-label">{maxLabel}</text>
+          <text x={padding.left - 6} y={height - padding.bottom} textAnchor="end" className="line-chart-label">0</text>
         </svg>
       ) : <p className="muted">No usage in this timeframe</p>}
     </div>
@@ -167,7 +244,7 @@ function DonutChart({ title, rows, showPercent = false }: { title: string; rows:
           {total > 0 ? rows.map((row) => {
             const fraction = row.spend / total;
             const dash = fraction * 263.89;
-            const segment = <circle key={row.name} cx="60" cy="60" r="42" fill="none" stroke={row.color} strokeWidth="18" strokeDasharray={`${dash} ${263.89 - dash}`} strokeDashoffset={-offset} pathLength="263.89" />;
+            const segment = <circle key={row.id || row.name} cx="60" cy="60" r="42" fill="none" stroke={row.color} strokeWidth="18" strokeDasharray={`${dash} ${263.89 - dash}`} strokeDashoffset={-offset} pathLength="263.89" />;
             offset += dash;
             return segment;
           }) : null}
@@ -177,7 +254,7 @@ function DonutChart({ title, rows, showPercent = false }: { title: string; rows:
         <div className="chart-legend">
           {rows.map((row) => {
             const percent = total > 0 ? `${((row.spend / total) * 100).toFixed(1)}%` : "0.0%";
-            return <div className="legend-row" key={row.name}><span className="legend-dot" style={{ background: row.color }} /> <span>{row.name}</span><strong>{showPercent ? percent : currency(row.spend)}</strong></div>;
+            return <div className="legend-row" key={row.id || row.name}><span className="legend-dot" style={{ background: row.color }} /> <span>{row.name}</span><strong>{showPercent ? percent : currency(row.spend)}</strong></div>;
           })}
         </div>
       </div>
@@ -221,45 +298,45 @@ function BarChart({ title, rows, color }: { title: string; rows: StatsBreakdownR
   );
 }
 
-export function DataTable({ icon, title, rows, columns }: { icon: React.ReactNode; title: string; rows: Array<Record<string, unknown>>; columns: string[] }) {
-  return <div className="panel wide"><PanelTitle icon={icon} title={title} /><table><thead><tr>{columns.map((column) => <th key={column}>{column}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={index}>{columns.map((column) => <td key={column}>{formatCell(row[column])}</td>)}</tr>)}</tbody></table></div>;
-}
+const logColumns = [
+  ["startTime", "Time"], ["model", "Model"], ["api_key", "Key"],
+  ["team_id", "Team"], ["spend", "Spend"]
+] as const;
 
-export function PaginatedDataTable({ icon, title, rows, columns, pageSize = 10 }: { icon: React.ReactNode; title: string; rows: Array<Record<string, unknown>>; columns: string[]; pageSize?: number }) {
-  const [page, setPage] = useState(0);
-  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
-  const currentPage = Math.min(page, pageCount - 1);
-  const start = currentPage * pageSize;
-  const visibleRows = rows.slice(start, start + pageSize);
-
-  useEffect(() => {
-    setPage(0);
-  }, [rows]);
-
-  return (
-    <div className="panel wide">
-      <div className="table-panel-head">
-        <PanelTitle icon={icon} title={title} />
-        <span className="muted">{rows.length ? `${start + 1}-${Math.min(start + pageSize, rows.length)} of ${rows.length}` : "0 logs"}</span>
-      </div>
-      <table>
-        <thead><tr>{columns.map((column) => <th key={column}>{column}</th>)}</tr></thead>
-        <tbody>{visibleRows.map((row, index) => <tr key={start + index}>{columns.map((column) => <td key={column}>{formatCell(row[column])}</td>)}</tr>)}</tbody>
-      </table>
-      <div className="pagination">
-        <button className="secondary" onClick={() => setPage(Math.max(0, currentPage - 1))} disabled={currentPage === 0}>Previous</button>
-        <span className="muted">Page {currentPage + 1} of {pageCount}</span>
-        <button className="secondary" onClick={() => setPage(Math.min(pageCount - 1, currentPage + 1))} disabled={currentPage >= pageCount - 1}>Next</button>
-      </div>
+export function RecentLogs({ title, rows, page, total, onPage, zone }: {
+  title: string; rows: Array<Record<string, unknown>>; page: number; total: number;
+  onPage: (page: number) => void; zone: string;
+}) {
+  const dateFormat = new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium", timeStyle: "short", timeZone: zone === "UTC+8" ? "Asia/Shanghai" : "UTC"
+  });
+  const start = (page - 1) * 10;
+  return <div className="panel wide">
+    <div className="table-panel-head">
+      <PanelTitle icon={<Activity size={16} />} title={title} />
+      <span className="muted">{rows.length ? `${start + 1}-${start + rows.length} of ${total} · ${zone}` : "0 logs"}</span>
     </div>
-  );
+    {rows.length ? <table>
+      <thead><tr>{logColumns.map(([column, label]) => <th scope="col" key={column}>{label}</th>)}</tr></thead>
+      <tbody>{rows.map((row, index) => <tr key={String(row.request_id ?? start + index)}>
+        {logColumns.map(([column, label]) => {
+          const value = row[column];
+          const date = column === "startTime" ? Date.parse(String(value)) : NaN;
+          return <td key={column} data-label={label}>{column === "spend" && typeof value === "number"
+            ? currency(value) : Number.isFinite(date) ? dateFormat.format(date) : formatCell(value)}</td>;
+        })}
+      </tr>)}</tbody>
+    </table> : <p className="muted">No spend logs for this selection</p>}
+    {total > 10 && <Pagination page={page} pages={Math.ceil(total / 10)} onPage={onPage} />}
+  </div>;
 }
 
 export function PanelTitle({ icon, title }: { icon: React.ReactNode; title: string }) {
   return <h2 className="panel-title"><span>{icon}</span>{title}</h2>;
 }
 
-export function StatusBadge({ blocked }: { blocked: boolean }) {
+export function StatusBadge({ blocked, setting = false }: { blocked: boolean; setting?: boolean }) {
+  if (setting && blocked) return <span className="status neutral">Disabled</span>;
   return blocked ? <span className="status blocked"><ShieldCheck size={13} />Blocked</span> : <span className="status active"><Sparkles size={13} />Active</span>;
 }
 

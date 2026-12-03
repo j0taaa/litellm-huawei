@@ -1,20 +1,22 @@
 import { randomUUID } from "node:crypto";
-import pg from "pg";
+import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { LiteLLMClient } from "./litellm.js";
 
-const { Pool } = pg;
+import { mutateMetadata, type KeyMetadataRow } from "./metadata-transaction.js";
 
 export const ruleSchema = z.object({
   id: z.string().min(1).optional(),
   name: z.string().min(1),
   enabled: z.boolean().default(true),
-  pattern: z.string().min(1),
+  pattern: z.string().min(1).max(512),
   flags: z.array(z.enum(["ignore_case", "multiline", "dotall"])).default([]),
   action: z.enum(["block", "redact", "append"]),
   replacement: z.string().optional(),
   append_text: z.string().optional()
 }).superRefine((value, ctx) => {
+  const regexError = validatePattern(value.pattern);
+  if (regexError) ctx.addIssue({ code: "custom", message: regexError, path: ["pattern"] });
   if (value.action === "redact" && value.replacement === "") {
     ctx.addIssue({ code: "custom", message: "replacement cannot be empty", path: ["replacement"] });
   }
@@ -23,11 +25,39 @@ export const ruleSchema = z.object({
   }
 });
 
+function validatePattern(pattern: string): string | undefined {
+  try { new RegExp(pattern, "u"); } catch { return "Invalid regular expression"; }
+  // Groups may organize alternatives, but only individual characters/classes may repeat.
+  // Reject Python/JS-specific group extensions, escapes and unbounded wildcard chains.
+  const tokens = pattern.match(/\\.|\[(?:\\.|[^\]\\])*\]|\{\d+(?:,\d*)?\}|./gs) ?? [];
+  let repeats = 0;
+  let optionals = 0;
+  for (const [index, token] of tokens.entries()) {
+    if (token === "(" && tokens[index + 1] === "?" && tokens[index + 2] !== ":") {
+      return "Use plain or noncapturing groups. Lookaround and inline flags are unsupported";
+    }
+    if (token === "?" && tokens[index - 1] === "(") continue;
+    if (/^\\(?:[1-9pPkKcCuUxX]|0\d)/.test(token) || /^\[/.test(token) && /\\[pPcCuU]/.test(token)) {
+      return "Use portable character classes and literal characters instead of this escape";
+    }
+    if (!/^(?:[*+?]|\{)/.test(token)) continue;
+    const previous = tokens[index - 1];
+    if (token === "?" && previous && /^(?:[*+?]|\{)/.test(previous)) continue;
+    if (previous === ")") return "Repeating a group is unsupported. Repeat individual characters or classes";
+    if (token.startsWith("{") && (token.match(/\d+/g) ?? []).some((n) => Number(n) > 256)) {
+      return "A repeat cannot exceed 256 characters";
+    }
+    if (token === "?" && ++optionals > 6) return "Use at most six optional elements in a pattern";
+    if (token !== "?" && ++repeats > 2) return "Use at most two repetitions in a pattern";
+  }
+  return undefined;
+}
+
 export const policyInputSchema = z.object({
   name: z.string().min(1),
   description: z.string().optional().default(""),
   enabled: z.boolean().default(true),
-  rules: z.array(ruleSchema).default([])
+  rules: z.array(ruleSchema).max(64).default([])
 });
 
 export const assignmentInputSchema = z.object({
@@ -56,23 +86,11 @@ type AssignmentRow = {
   target_id: string;
 };
 
-type LiteLLMKey = {
-  token?: string;
-  key_name?: string;
-  key_alias?: string;
-  team_id?: string | null;
-  metadata?: Record<string, unknown> | null;
-};
-
 export class PromptPolicyStore {
-  private pool: pg.Pool | null;
-
-  constructor(databaseUrl: string, private litellm: LiteLLMClient) {
-    this.pool = databaseUrl ? new Pool({ connectionString: databaseUrl }) : null;
-  }
+  constructor(private readonly pool: Pool, private readonly litellm: LiteLLMClient) {}
 
   async ready() {
-    const pool = this.requirePool();
+    const pool = this.pool;
     await pool.query(`
       CREATE TABLE IF NOT EXISTS prompt_policies (
         id TEXT PRIMARY KEY,
@@ -100,193 +118,135 @@ export class PromptPolicyStore {
     return policies.map((policy) => serializePolicy(policy, assignments.filter((assignment) => assignment.policy_id === policy.id)));
   }
 
-  async create(input: PromptPolicyInput, litellmKey: string) {
-    const policy = normalizePolicyInput(input);
+  async create(input: PromptPolicyInput, token: string, assignments: PromptPolicyAssignment[] = []) {
+    const normalized = normalizePolicyInput(input);
     const id = `policy-${randomUUID()}`;
-    const row = await this.requirePool().query<PromptPolicyRow>(
-      `INSERT INTO prompt_policies (id, name, description, enabled, rules)
-       VALUES ($1, $2, $3, $4, $5::jsonb)
-       RETURNING *`,
-      [id, policy.name, policy.description, policy.enabled, JSON.stringify(policy.rules)]
-    );
-    await this.syncAllEffectivePolicies(litellmKey);
-    return serializePolicy(row.rows[0], []);
+    const insert = async (client?: PoolClient) => {
+      const db = client ?? this.pool;
+      const row = await db.query<PromptPolicyRow>(
+        `INSERT INTO prompt_policies (id, name, description, enabled, rules)
+         VALUES ($1, $2, $3, $4, $5::jsonb) RETURNING *`,
+        [id, normalized.name, normalized.description, normalized.enabled, JSON.stringify(normalized.rules)]
+      );
+      const effective = assignments.length && client ? await this.replaceAssignments(client, id, assignments) : [];
+      return serializePolicy(row.rows[0], effective);
+    };
+    return assignments.length ? this.change(token, insert) : insert();
   }
 
-  async update(id: string, input: PromptPolicyInput, litellmKey: string) {
-    const policy = normalizePolicyInput(input);
-    const row = await this.requirePool().query<PromptPolicyRow>(
-      `UPDATE prompt_policies
-       SET name = $2, description = $3, enabled = $4, rules = $5::jsonb, updated_at = now()
-       WHERE id = $1
-       RETURNING *`,
-      [id, policy.name, policy.description, policy.enabled, JSON.stringify(policy.rules)]
-    );
-    if (!row.rows[0]) throw Object.assign(new Error("policy_not_found"), { statusCode: 404 });
-    await this.syncAllEffectivePolicies(litellmKey);
-    const assignments = await this.assignmentRows();
-    return serializePolicy(row.rows[0], assignments.filter((assignment) => assignment.policy_id === id));
-  }
-
-  async delete(id: string, litellmKey: string) {
-    await this.requirePool().query("DELETE FROM prompt_policies WHERE id = $1", [id]);
-    await this.syncAllEffectivePolicies(litellmKey);
-    return { ok: true };
-  }
-
-  async setAssignments(id: string, assignments: PromptPolicyAssignment[], litellmKey: string) {
-    const exists = await this.requirePool().query("SELECT id FROM prompt_policies WHERE id = $1", [id]);
-    if (!exists.rows[0]) throw Object.assign(new Error("policy_not_found"), { statusCode: 404 });
-    const pool = this.requirePool();
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      await client.query("DELETE FROM prompt_policy_assignments WHERE policy_id = $1", [id]);
-      for (const assignment of assignments) {
-        await client.query(
-          `INSERT INTO prompt_policy_assignments (policy_id, target_type, target_id)
-           VALUES ($1, $2, $3)
-           ON CONFLICT DO NOTHING`,
-          [id, assignment.target_type, assignment.target_id]
-        );
-      }
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
-    await this.syncAllEffectivePolicies(litellmKey);
-    const policy = (await this.policyRows()).find((item) => item.id === id);
-    return serializePolicy(policy!, await this.assignmentRowsForPolicy(id));
-  }
-
-  async setKeyPolicyAssignments(keyId: string, policyIds: string[], litellmKey: string) {
-    const pool = this.requirePool();
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      await client.query("DELETE FROM prompt_policy_assignments WHERE target_type = 'key' AND target_id = $1", [keyId]);
-      for (const policyId of policyIds) {
-        await client.query(
-          `INSERT INTO prompt_policy_assignments (policy_id, target_type, target_id)
-           SELECT id, 'key', $2 FROM prompt_policies WHERE id = $1
-           ON CONFLICT DO NOTHING`,
-          [policyId, keyId]
-        );
-      }
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
-    const key = (await this.litellmKeys(litellmKey)).find((row) => keyIdentifier(row) === keyId);
-    if (key) await this.syncKey(key, litellmKey);
-    return { ok: true };
-  }
-
-  async setTeamPolicyAssignments(teamId: string, policyIds: string[], litellmKey: string) {
-    const pool = this.requirePool();
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      await client.query("DELETE FROM prompt_policy_assignments WHERE target_type = 'team' AND target_id = $1", [teamId]);
-      for (const policyId of policyIds) {
-        await client.query(
-          `INSERT INTO prompt_policy_assignments (policy_id, target_type, target_id)
-           SELECT id, 'team', $2 FROM prompt_policies WHERE id = $1
-           ON CONFLICT DO NOTHING`,
-          [policyId, teamId]
-        );
-      }
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
-    await this.syncAllEffectivePolicies(litellmKey);
-    return { ok: true };
-  }
-
-  async metadataForKey(keyId: string | null, teamId: string | null, existingMetadata: Record<string, unknown> | null | undefined) {
-    const policies = await this.effectivePolicySnapshot(keyId, teamId);
-    return mergePolicyMetadata(existingMetadata, policies);
-  }
-
-  async syncAllEffectivePolicies(litellmKey: string) {
-    const keys = await this.litellmKeys(litellmKey);
-    await Promise.all(keys.map((key) => this.syncKey(key, litellmKey)));
-  }
-
-  async syncKey(key: LiteLLMKey, litellmKey: string) {
-    const keyId = keyIdentifier(key);
-    if (!keyId) return;
-    const metadata = await this.metadataForKey(keyId, key.team_id || null, key.metadata);
-    await this.litellm.request("/key/update", litellmKey, {
-      method: "POST",
-      body: JSON.stringify({ key: keyId, metadata })
+  async update(id: string, input: PromptPolicyInput, token: string, assignments?: PromptPolicyAssignment[]) {
+    const normalized = normalizePolicyInput(input);
+    return this.change(token, async (client) => {
+      const row = await client.query<PromptPolicyRow>(
+        `UPDATE prompt_policies SET name = $2, description = $3, enabled = $4,
+          rules = $5::jsonb, updated_at = now() WHERE id = $1 RETURNING *`,
+        [id, normalized.name, normalized.description, normalized.enabled, JSON.stringify(normalized.rules)]
+      );
+      if (!row.rows[0]) throw Object.assign(new Error("policy_not_found"), { statusCode: 404 });
+      const effective = assignments === undefined
+        ? (await this.assignmentRows(client)).filter((assignment) => assignment.policy_id === id)
+        : await this.replaceAssignments(client, id, assignments);
+      return serializePolicy(row.rows[0], effective);
     });
   }
 
-  private async effectivePolicySnapshot(keyId: string | null, teamId: string | null) {
-    const [policies, assignments] = await Promise.all([this.policyRows(), this.assignmentRows()]);
-    const policyMap = new Map(policies.map((policy) => [policy.id, policy]));
-    const teamPolicies = assignments.filter((assignment) => assignment.target_type === "team" && assignment.target_id === teamId);
-    const keyPolicies = assignments.filter((assignment) => assignment.target_type === "key" && assignment.target_id === keyId);
-    return [...teamPolicies, ...keyPolicies]
-      .map((assignment) => ({ assignment, policy: policyMap.get(assignment.policy_id) }))
-      .filter((item): item is { assignment: AssignmentRow; policy: PromptPolicyRow } => Boolean(item.policy))
-      .map(({ assignment, policy }) => ({
-        id: policy.id,
-        name: policy.name,
-        source: assignment.target_type,
-        enabled: policy.enabled,
-        rules: policy.rules
-      }));
+  async delete(id: string, token: string) {
+    return this.change(token, async (client) => {
+      await client.query("DELETE FROM prompt_policies WHERE id = $1", [id]);
+      return { ok: true };
+    });
   }
 
-  private async litellmKeys(litellmKey: string): Promise<LiteLLMKey[]> {
-    const response = await this.litellm.request<unknown>("/key/list?page=1&size=100&return_full_object=true", litellmKey);
-    if (Array.isArray(response)) return response as LiteLLMKey[];
-    if (response && typeof response === "object") {
-      const record = response as Record<string, unknown>;
-      for (const key of ["keys", "data"]) {
-        if (Array.isArray(record[key])) return record[key] as LiteLLMKey[];
-      }
+  async setAssignments(id: string, assignments: PromptPolicyAssignment[], token: string) {
+    return this.change(token, async (client) => {
+      const exists = await client.query<PromptPolicyRow>("SELECT * FROM prompt_policies WHERE id = $1", [id]);
+      if (!exists.rows[0]) throw Object.assign(new Error("policy_not_found"), { statusCode: 404 });
+      return serializePolicy(exists.rows[0], await this.replaceAssignments(client, id, assignments));
+    });
+  }
+
+  private async replaceAssignments(client: PoolClient, id: string, assignments: PromptPolicyAssignment[]) {
+    for (const target of assignments) {
+      const targetTable = target.target_type === "team" ? '"LiteLLM_TeamTable"' : '"LiteLLM_VerificationToken"';
+      const identifier = target.target_type === "team" ? "team_id" : "token";
+      const row = await client.query(`SELECT 1 FROM ${targetTable} WHERE ${identifier} = $1`, [target.target_id]);
+      if (!row.rowCount) throw Object.assign(new Error("Assignment target no longer exists"), { statusCode: 400 });
     }
-    return [];
+    await client.query("DELETE FROM prompt_policy_assignments WHERE policy_id = $1", [id]);
+    for (const assignment of assignments) {
+      await client.query(
+        `INSERT INTO prompt_policy_assignments (policy_id, target_type, target_id)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+        [id, assignment.target_type, assignment.target_id]
+      );
+    }
+    return (await this.assignmentRows(client)).filter((assignment) => assignment.policy_id === id);
   }
 
-  private async policyRows() {
-    const result = await this.requirePool().query<PromptPolicyRow>("SELECT * FROM prompt_policies ORDER BY created_at DESC");
-    return result.rows;
+  async setKeyPolicyAssignments(id: string, ids: string[], token: string) {
+    return this.setTargetAssignments("key", id, ids, token);
   }
 
-  private async assignmentRows() {
-    const result = await this.requirePool().query<AssignmentRow>("SELECT policy_id, target_type, target_id FROM prompt_policy_assignments ORDER BY created_at ASC");
-    return result.rows;
+  async setTeamPolicyAssignments(id: string, ids: string[], token: string) {
+    return this.setTargetAssignments("team", id, ids, token);
   }
 
-  private async assignmentRowsForPolicy(policyId: string) {
-    const result = await this.requirePool().query<AssignmentRow>(
-      "SELECT policy_id, target_type, target_id FROM prompt_policy_assignments WHERE policy_id = $1 ORDER BY created_at ASC",
-      [policyId]
-    );
-    return result.rows;
+  private async setTargetAssignments(type: "team" | "key", id: string, ids: string[], token: string) {
+    return this.change(token, async (client) => {
+      await client.query("DELETE FROM prompt_policy_assignments WHERE target_type = $1 AND target_id = $2", [type, id]);
+      const result = await client.query(
+        `INSERT INTO prompt_policy_assignments (policy_id, target_type, target_id)
+         SELECT id, $1, $2 FROM prompt_policies WHERE id = ANY($3::text[])`, [type, id, ids]
+      );
+      if (result.rowCount !== new Set(ids).size) {
+        throw Object.assign(new Error("An assigned policy no longer exists"), { statusCode: 400 });
+      }
+      return { ok: true };
+    }, { type, id });
   }
 
-  private requirePool() {
-    if (!this.pool) throw Object.assign(new Error("ui_database_url_required"), { statusCode: 500 });
-    return this.pool;
+  async metadataForKey(keyId: string | null, teamId: string | null, existingMetadata: Record<string, unknown> | null | undefined) {
+    const createMetadata = await this.snapshot(this.pool);
+    return createMetadata({ token: keyId || undefined, team_id: teamId, metadata: existingMetadata });
   }
+
+  private change<T>(token: string, mutate: (client: PoolClient) => Promise<T>, target?: { id: string; type: "team" | "key" }) {
+    return mutateMetadata(this.pool, this.litellm, token, mutate, (client) => this.snapshot(client), target);
+  }
+
+  private async snapshot(db: Pool | PoolClient) {
+    const items = await this.policyRows(db);
+    const assignments = await this.assignmentRows(db);
+    const byTarget = new Map<string, Array<Record<string, unknown>>>();
+    const byId = new Map(items.map((item) => [item.id, item]));
+    for (const assignment of assignments) {
+      const item = byId.get(assignment.policy_id);
+      if (!item) continue;
+      const target = `${assignment.target_type}:${assignment.target_id}`;
+      const assigned = byTarget.get(target) ?? [];
+      assigned.push({ id: item.id, name: item.name, source: assignment.target_type,
+        enabled: item.enabled, rules: item.rules });
+      byTarget.set(target, assigned);
+    }
+    return (key: KeyMetadataRow) => mergePolicyMetadata(key.metadata, [
+      ...(byTarget.get(`team:${key.team_id}`) ?? []),
+      ...(byTarget.get(`key:${key.token}`) ?? [])
+    ]);
+  }
+
+  private async policyRows(db: Pool | PoolClient = this.pool) {
+    return (await db.query<PromptPolicyRow>("SELECT * FROM prompt_policies ORDER BY created_at DESC")).rows;
+  }
+
+  private async assignmentRows(db: Pool | PoolClient = this.pool) {
+    return (await db.query<AssignmentRow>(
+      "SELECT policy_id, target_type, target_id FROM prompt_policy_assignments ORDER BY created_at ASC, policy_id"
+    )).rows;
+  }
+
 }
 
-export function keyIdentifier(row: LiteLLMKey): string {
+export function keyIdentifier(row: KeyMetadataRow): string {
   return row.token || row.key_name || "";
 }
 

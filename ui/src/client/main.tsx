@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { BarChart3, BrainCircuit, ExternalLink, KeyRound, Layers3, LogOut, MessageSquare, Regex, Search, Users } from "lucide-react";
+import { BarChart3, BrainCircuit, ExternalLink, KeyRound, Layers3, LogOut, Menu, MessageSquare, Regex, Search, Users } from "lucide-react";
 import type { SessionUser } from "../shared/types";
-import { api } from "./api";
+import { api, messageFor, useResource } from "./api";
 import { KeysPage } from "./pages/keys-page";
 import { KeyStatsPage, StatsPage, TeamStatsPage } from "./pages/stats-pages";
 import { ModelsPage } from "./pages/models-page";
@@ -29,6 +29,29 @@ function App() {
   const [session, setSession] = useState<SessionUser | null>(null);
   const [loading, setLoading] = useState(true);
   const { route, navigate } = useRoute();
+  const [sessionMessage, setSessionMessage] = useState("");
+  const config = useResource<{ litellmUiUrl: string }>("/api/config");
+  function endSession() {
+    setSession(null);
+    navigate("/stats");
+  }
+
+  useEffect(() => {
+    try { localStorage.removeItem("huawei-litellm-ui:test-page-state"); } catch { /* Storage may be unavailable. */ }
+    function expired() {
+      setSession(null);
+      setSessionMessage("Your session expired. Sign in again.");
+    }
+    window.addEventListener("maas-session-expired", expired);
+    function passwordChange() {
+      setSession((current) => current ? { ...current, requiresPasswordChange: true } : current);
+    }
+    window.addEventListener("maas-password-change", passwordChange);
+    return () => {
+      window.removeEventListener("maas-session-expired", expired);
+      window.removeEventListener("maas-password-change", passwordChange);
+    };
+  }, []);
 
   useEffect(() => {
     api<SessionUser>("/api/session")
@@ -38,16 +61,21 @@ function App() {
   }, []);
 
   if (loading) return <div className="boot">Loading</div>;
-  if (!session) return <Login onLogin={(nextSession) => { setSession(nextSession); navigate(normalizeRoute(window.location.pathname)); }} />;
+  if (!session) return <Login notice={sessionMessage} onLogin={(nextSession) => { setSessionMessage(""); setSession(nextSession); }} />;
+  if (session.requiresPasswordChange) return <ChangePassword onChanged={() => {
+    setSessionMessage("Password changed. Sign in with your new password.");
+    endSession();
+  }} />;
+  const isAdmin = session.userRole === "proxy_admin";
   const activeRoute = activeNavRoute(route);
   return (
-    <AppLayout session={session} route={activeRoute} onNavigate={navigate} onLogout={() => setSession(null)}>
-      {renderRoute(route, navigate)}
+    <AppLayout session={session} route={activeRoute} onNavigate={navigate} onLogout={endSession} adminUiUrl={config.data?.litellmUiUrl}>
+      {isAdmin || allowedForUser(activeRoute) ? renderRoute(route, navigate, session) : <p role="alert">You do not have access to this page.</p>}
     </AppLayout>
   );
 }
 
-function Login({ onLogin }: { onLogin: (session: SessionUser) => void }) {
+function Login({ onLogin, notice }: { onLogin: (session: SessionUser) => void; notice: string }) {
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -75,45 +103,93 @@ function Login({ onLogin }: { onLogin: (session: SessionUser) => void }) {
         </div>
         <label>
           Username
-          <input value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" />
+          <input required value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" />
         </label>
         <label>
           Password
-          <input value={password} onChange={(event) => setPassword(event.target.value)} type="password" autoComplete="current-password" />
+          <input required value={password} onChange={(event) => setPassword(event.target.value)} type="password" autoComplete="current-password" />
         </label>
-        {error ? <div className="error">{error}</div> : null}
+        {notice ? <p role="status">{notice}</p> : null}
+        {error ? <div className="error" role="alert">{error}</div> : null}
         <button className="primary" disabled={busy}>{busy ? "Signing in" : "Sign in"}</button>
       </form>
     </main>
   );
 }
 
-function AppLayout({ session, route, onNavigate, onLogout, children }: { session: SessionUser; route: RoutePath; onNavigate: (path: RoutePath) => void; onLogout: () => void; children: React.ReactNode }) {
+function ChangePassword({ onChanged }: { onChanged: () => void }) {
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    setBusy(true);
+    setError("");
+    try {
+      await api("/api/password/change", { method: "POST", body: Object.fromEntries(form) });
+      onChanged();
+    } catch (failure) {
+      setError(messageFor(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <main className="login-screen">
+    <form className="login-panel" onSubmit={submit}>
+      <h1>Change password</h1>
+      <label>Current password<input required name="current_password" type="password" autoComplete="current-password" /></label>
+      <label>New password<input required name="new_password" type="password" autoComplete="new-password" /></label>
+      {error && <p className="error" role="alert">{error}</p>}
+      <button className="primary" disabled={busy}>Change password</button>
+    </form>
+  </main>;
+}
+
+function allowedForUser(route: RoutePath) {
+  return route === "/stats" || route === "/keys" || route === "/test";
+}
+
+function AppLayout({ session, route, onNavigate, onLogout, adminUiUrl, children }: {
+  session: SessionUser; route: RoutePath; onNavigate: (path: RoutePath) => void; onLogout: () => void;
+  adminUiUrl?: string; children: React.ReactNode;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [error, setError] = useState("");
+  const isAdmin = session.userRole === "proxy_admin";
   async function logout() {
-    await api("/api/logout", { method: "POST" });
-    onLogout();
-    onNavigate("/stats");
+    try {
+      await api("/api/logout", { method: "POST" });
+      onLogout();
+    } catch (failure) {
+      setError(messageFor(failure));
+    }
   }
 
   return (
     <div className="app">
-      <aside className="sidebar">
+      <aside className={menuOpen ? "sidebar menu-open" : "sidebar"}>
         <div className="brand">
           <KeyRound size={20} />
           <span>MaaS LiteLLM</span>
+          <button type="button" className="icon menu-toggle" aria-expanded={menuOpen} aria-controls="account-menu"
+            aria-label={menuOpen ? "Close navigation" : "Open navigation"} onClick={() => setMenuOpen(!menuOpen)}><Menu size={20} /></button>
         </div>
-        <nav>
-          {routes.map((item) => (
-            <NavLink key={item.path} active={route === item.path} icon={item.icon} label={item.label} path={item.path} onNavigate={onNavigate} />
-          ))}
-        </nav>
-        <a className="nav litellm-external" href={liteLLMUiUrl()} target="_blank" rel="noreferrer">
-          <ExternalLink size={18} /><span>LiteLLM UI</span>
-        </a>
-        <div className="account">
-          <strong>{session.userEmail || session.userId}</strong>
-          <span>{session.userRole}</span>
-          <button className="ghost" onClick={logout}><LogOut size={16} /> Logout</button>
+        <div id="account-menu" className="account-menu">
+          <nav aria-label="Main navigation">
+            {routes.filter(({ path }) => isAdmin || allowedForUser(path)).map((item) => (
+              <NavLink key={item.path} active={route === item.path} icon={item.icon} label={item.label} path={item.path}
+                onNavigate={(path) => { setMenuOpen(false); onNavigate(path); }} />
+            ))}
+          </nav>
+          {isAdmin && <a className="nav litellm-external" href={adminUiUrl || liteLLMUiUrl()} target="_blank" rel="noreferrer">
+            <ExternalLink size={18} /><span>LiteLLM UI</span>
+          </a>}
+          <div className="account">
+            <strong>{session.userEmail || session.userId}</strong>
+            <span>{session.userRole}</span>
+            <button className="ghost" onClick={logout}><LogOut size={16} /> Logout</button>
+            {error && <div className="error" role="alert">{error}</div>}
+          </div>
         </div>
       </aside>
       <main className="content">{children}</main>
@@ -122,7 +198,6 @@ function AppLayout({ session, route, onNavigate, onLogout, children }: { session
 }
 
 function liteLLMUiUrl(): string {
-  if (import.meta.env.VITE_LITELLM_UI_URL) return import.meta.env.VITE_LITELLM_UI_URL;
   const host = window.location.hostname.includes(":") ? `[${window.location.hostname}]` : window.location.hostname;
   return `${window.location.protocol}//${host}:4000/ui/`;
 }
@@ -143,20 +218,20 @@ function NavLink({ active, icon, label, path, onNavigate }: { active: boolean; i
   );
 }
 
-function renderRoute(route: RoutePath, navigate: (path: RoutePath) => void): React.ReactNode {
+function renderRoute(route: RoutePath, navigate: (path: RoutePath) => void, session: SessionUser): React.ReactNode {
   if (route.startsWith("/stats/keys/")) {
     return <KeyStatsPage keyId={decodeURIComponent(route.slice("/stats/keys/".length))} onBack={() => navigate("/stats")} />;
   }
   if (route.startsWith("/stats/teams/")) {
     return <TeamStatsPage teamId={decodeURIComponent(route.slice("/stats/teams/".length))} onBack={() => navigate("/stats")} />;
   }
-  if (route === "/keys") return <KeysPage />;
+  if (route === "/keys") return <KeysPage isAdmin={session.userRole === "proxy_admin"} />;
   if (route === "/teams") return <TeamsPage />;
   if (route === "/models") return <ModelsPage />;
   if (route === "/policies") return <PoliciesPage />;
   if (route === "/skills") return <SkillsPage />;
   if (route === "/search-tools") return <SearchToolsPage />;
-  if (route === "/test") return <TestPage />;
+  if (route === "/test") return <TestPage key={session.userId} accountId={session.userId} isAdmin={session.userRole === "proxy_admin"} />;
   return <StatsPage onNavigate={navigate} />;
 }
 

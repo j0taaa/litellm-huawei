@@ -38,7 +38,7 @@ export type KeyFormState = {
   blocked: boolean;
   expires: boolean;
   durationAmount: number;
-  durationUnit: DurationUnit;
+  durationUnit: DurationUnit | "s";
   models: string[];
   policyIds: string[];
   skillIds: string[];
@@ -122,7 +122,7 @@ export type SkillFormState = {
 export type TestChatMessage = {
   role: "user" | "assistant" | "system";
   content: string;
-  imageCount?: number;
+  images?: TestImageAttachment[];
 };
 
 export type TestImageAttachment = {

@@ -1,6 +1,7 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { LiteLLMClient } from "./litellm.js";
+import { constants } from "node:fs";
+import { HttpError, type LiteLLMClient } from "./litellm.js";
 
 type PriceRange = {
   start: number;
@@ -41,74 +42,122 @@ export type ModelSyncResult = {
   models: number;
   deleted: number;
   created: number;
+  updated: number;
 };
 
 const defaultOpenAIBase = "https://api-ap-southeast-1.modelarts-maas.com/openai/v1";
 
-export async function syncHuaweiModels(options: {
+type SyncOptions = {
   catalogUrl: string;
   generatedDir: string;
   litellm: LiteLLMClient;
   token: string;
-}): Promise<ModelSyncResult> {
-  const catalog = await loadCatalog(options.catalogUrl);
-  validateCatalog(catalog);
-  const seed = modelEntries(catalog);
-  await writeGeneratedFiles(options.generatedDir, catalog, seed);
+};
 
-  const existing = await options.litellm.request<unknown>("/model/info", options.token);
-  const deletable = modelRows(existing).filter(isHuaweiMaaSModel);
-  let deleted = 0;
-  for (const model of deletable) {
-    const id = modelId(model);
-    if (!id) continue;
-    try {
-      await options.litellm.request("/model/delete", options.token, {
-        method: "POST",
-        body: JSON.stringify({ id })
-      });
-      deleted += 1;
-    } catch {
-      // Continue reseeding even if a stale DB model has already been removed.
+let ongoing: Promise<ModelSyncResult> | undefined;
+
+export function syncHuaweiModels(options: SyncOptions): Promise<ModelSyncResult> {
+  if (ongoing) throw new HttpError(409, "A catalog sync is already running");
+  ongoing = reconcile(options).finally(() => { ongoing = undefined; });
+  return ongoing;
+}
+
+async function reconcile(options: SyncOptions): Promise<ModelSyncResult> {
+  let catalog: HuaweiCatalog;
+  let seed: ReturnType<typeof modelEntries>;
+  try {
+    catalog = await loadCatalog(options.catalogUrl);
+    seed = modelEntries(catalog);
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, error instanceof Error ? `Invalid catalog: ${error.message}` : "Could not load the catalog");
+  }
+  const desired = new Map(seed.map((model) => {
+    const id = huaweiModelId(model.model_name);
+    return [id, resolveEnvRefsForLiteLLM({
+      ...model,
+      model_info: { ...model.model_info, id, db_model: true }
+    })];
+  }));
+  if (desired.size !== seed.length) throw new HttpError(400, "Catalog deployment IDs overlap");
+  try {
+    await mkdir(options.generatedDir, { recursive: true });
+    await access(options.generatedDir, constants.W_OK);
+  } catch {
+    throw new HttpError(503, "The UI container cannot write its generated catalog directory");
+  }
+
+  const rows = modelRows(await options.litellm.request("/model/info", options.token));
+  const existing = new Map(rows.flatMap((model) => {
+    const id = stringField(objectField(model, "model_info"), "id");
+    return id ? [[id, model] as const] : [];
+  }));
+  for (const [id, model] of desired) {
+    const current = existing.get(id);
+    if (current && !isCatalogModel(current) && !canAdopt(current, model)) {
+      throw new HttpError(409, `A custom deployment uses the catalog ID ${id}`);
     }
   }
 
   let created = 0;
-  for (const model of seed) {
-    const payload = {
-      ...model,
-      model_info: {
-        ...model.model_info,
-        id: huaweiModelId(model.model_name),
-        db_model: true
-      }
-    };
-    try {
-      await options.litellm.request("/model/delete", options.token, {
-        method: "POST",
-        body: JSON.stringify({ id: payload.model_info.id })
+  let updated = 0;
+  let deleted = 0;
+  for (const [id, model] of desired) {
+    if (existing.has(id)) {
+      const { id: _id, ...modelInfo } = model.model_info;
+      await options.litellm.request(`/model/${encodeURIComponent(id)}/update`, options.token, {
+        method: "PATCH",
+        body: JSON.stringify({ ...model, model_info: modelInfo })
       });
-    } catch {
-      // LiteLLM returns an error when the exact generated id is not present.
+      updated++;
+    } else {
+      await options.litellm.request("/model/new", options.token, {
+        method: "POST", body: JSON.stringify(model)
+      });
+      created++;
     }
-    await options.litellm.request("/model/new", options.token, {
-      method: "POST",
-      body: JSON.stringify(resolveEnvRefsForLiteLLM(payload))
-    });
-    created += 1;
   }
 
-  return {
-    catalogUrl: options.catalogUrl,
-    models: seed.length,
-    deleted,
-    created
-  };
+  for (const [id, model] of existing) {
+    if (desired.has(id) || !isCatalogModel(model)) continue;
+    try {
+      await options.litellm.request("/model/delete", options.token, {
+        method: "POST", body: JSON.stringify({ id })
+      });
+      deleted++;
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.statusCode !== 404) throw error;
+    }
+  }
+  try {
+    await writeGeneratedFiles(options.generatedDir, catalog, seed);
+  } catch {
+    throw new HttpError(503, "The models were synced, but the generated catalog files could not be saved. Retry the sync.");
+  }
+
+  return { catalogUrl: options.catalogUrl, models: seed.length, deleted, created, updated };
+}
+
+function isCatalogModel(model: Record<string, unknown>) {
+  return objectField(model, "model_info").huawei_catalog_managed === true;
+}
+
+function canAdopt(existing: Record<string, unknown>, desired: ReturnType<typeof modelEntries>[number]) {
+  const info = objectField(existing, "model_info");
+  const params = objectField(existing, "litellm_params");
+  const candidate = desired.litellm_params;
+  return info.db_model === true &&
+    info.key === desired.model_name &&
+    objectField(info, "huawei_maas").id === desired.model_name &&
+    existing.model_name === desired.model_name &&
+    (params.model === candidate.model || params.model === `openai/${candidate.model}`) &&
+    params.custom_llm_provider === candidate.custom_llm_provider &&
+    params.api_base === candidate.api_base;
 }
 
 export async function loadCatalog(source: string): Promise<HuaweiCatalog> {
   if (source.startsWith("http://") || source.startsWith("https://")) {
-    const response = await fetch(source);
+    const response = await fetch(source, { signal: AbortSignal.timeout(15_000) });
     if (!response.ok) throw new Error(`catalog returned HTTP ${response.status}`);
     return await response.json() as HuaweiCatalog;
   }
@@ -137,6 +186,7 @@ export function modelEntries(catalog: HuaweiCatalog) {
         ...costPerToken
       },
       model_info: {
+        huawei_catalog_managed: true,
         key: model.id,
         litellm_provider: "openai",
         mode: "chat",
@@ -203,8 +253,13 @@ async function writeGeneratedFiles(generatedDir: string, catalog: HuaweiCatalog,
 
 async function writeAtomic(target: string, content: string): Promise<void> {
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tmp, content);
-  await rename(tmp, target);
+  try {
+    await writeFile(tmp, content, { mode: 0o644, flag: "wx" });
+    await chmod(tmp, 0o644);
+    await rename(tmp, target);
+  } finally {
+    await rm(tmp, { force: true });
+  }
 }
 
 function modelRows(value: unknown): Array<Record<string, unknown>> {
@@ -212,16 +267,6 @@ function modelRows(value: unknown): Array<Record<string, unknown>> {
   if (!value || typeof value !== "object") return [];
   const data = (value as Record<string, unknown>).data;
   return Array.isArray(data) ? data as Array<Record<string, unknown>> : [];
-}
-
-function isHuaweiMaaSModel(model: Record<string, unknown>): boolean {
-  const modelInfo = objectField(model, "model_info");
-  return Boolean(objectField(modelInfo, "huawei_maas").id);
-}
-
-function modelId(model: Record<string, unknown>): string | null {
-  const modelInfo = objectField(model, "model_info");
-  return stringField(modelInfo, "id") || stringField(model, "model_name");
 }
 
 function huaweiModelId(modelName: string): string {
@@ -236,7 +281,7 @@ function resolveEnvRefsForLiteLLM<T extends { litellm_params?: Record<string, un
   if (typeof apiKey === "string" && apiKey.startsWith("os.environ/")) {
     const envName = apiKey.split("/", 2)[1];
     const value = process.env[envName];
-    if (!value) throw new Error(`${envName} is required to sync DB-backed LiteLLM models`);
+    if (!value) throw new HttpError(503, `${envName} is required to sync DB-backed LiteLLM models`);
     litellmParams.api_key = value;
   }
   return cloned;

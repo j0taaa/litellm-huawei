@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -101,7 +101,7 @@ describe("model catalog sync", () => {
     }
   });
 
-  it("writes generated catalog files and reseeds Huawei MaaS models", async () => {
+  it("updates catalog deployments in place and preserves unmarked custom OpenRouter models", async () => {
     vi.stubEnv("HUAWEI_MAAS_API_KEY", "resolved-maas-key");
     const dir = await mkdtemp(path.join(os.tmpdir(), "huawei-sync-"));
     const calls: Array<{ path: string; body?: any }> = [];
@@ -111,8 +111,9 @@ describe("model catalog sync", () => {
         if (requestPath === "/model/info") {
           return {
             data: [
-              { model_name: "old", model_info: { id: "huawei-maas-old", huawei_maas: { id: "old" } } },
-              { model_name: "custom", model_info: { id: "custom-model" } }
+              { model_name: "old", model_info: { id: "huawei-maas-old", huawei_catalog_managed: true } },
+              { ...modelEntries(catalog)[0], model_info: { ...modelEntries(catalog)[0].model_info, id: "huawei-maas-deepseek-v4-flash" } },
+              { model_name: "custom", model_info: { id: "custom-model", huawei_maas: { id: "openrouter/example" } } }
             ]
           };
         }
@@ -127,20 +128,21 @@ describe("model catalog sync", () => {
       await expect(syncHuaweiModels({ catalogUrl: catalogPath, generatedDir, litellm: litellm as any, token: "sk-test" })).resolves.toMatchObject({
         models: 2,
         deleted: 1,
-        created: 2
+        created: 1,
+        updated: 1
       });
       await expect(readFile(path.join(generatedDir, "huawei_catalog.json"), "utf-8")).resolves.toContain("\"glm-5.1\"");
       await expect(readFile(path.join(generatedDir, "model_seed.json"), "utf-8")).resolves.toContain("\"deepseek-v4-flash\"");
       await expect(readFile(path.join(generatedDir, "model_seed.json"), "utf-8")).resolves.toContain("os.environ/HUAWEI_MAAS_API_KEY");
       expect(calls.filter((call) => call.path === "/model/new").map((call) => call.body.model_info.id)).toEqual([
-        "huawei-maas-deepseek-v4-flash",
         "huawei-maas-glm-5-1"
       ]);
       expect(calls.filter((call) => call.path === "/model/new").map((call) => call.body.litellm_params.api_key)).toEqual([
-        "resolved-maas-key",
         "resolved-maas-key"
       ]);
-      expect(calls.some((call) => call.path === "/model/delete" && call.body.id === "huawei-maas-old")).toBe(true);
+      expect(calls.filter((call) => call.path === "/model/delete").map((call) => call.body.id)).toEqual(["huawei-maas-old"]);
+      expect(calls.find((call) => call.path === "/model/huawei-maas-deepseek-v4-flash/update")?.body.model_info.huawei_catalog_managed).toBe(true);
+      expect((await stat(path.join(generatedDir, "model_seed.json"))).mode & 0o777).toBe(0o644);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

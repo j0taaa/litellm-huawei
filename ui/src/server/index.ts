@@ -1,579 +1,617 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import cookie from "@fastify/cookie";
-import formbody from "@fastify/formbody";
+import helmet from "@fastify/helmet";
+import rateLimit from "@fastify/rate-limit";
+import pg from "pg";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
-import { loadConfig } from "./config.js";
-import { ImageSupportStore, imageSupportInputSchema } from "./image-support.js";
-import { arrayFrom, filenamePart, normalizeModelInfoResponse, normalizeModelLists, objectField, publicSession, sendCsv, stringArrayField, stringField } from "./http-utils.js";
-import { LiteLLMClient } from "./litellm.js";
+import { loadConfig, type ServerConfig } from "./config.js";
+import { arrayFrom, filenamePart, normalizeModelInfoResponse, objectField, publicSession, sendCsv, stringArrayField, stringField } from "./http-utils.js";
+import { HttpError, LiteLLMClient } from "./litellm.js";
 import { syncHuaweiModels } from "./model-sync.js";
 import { PromptPolicyStore, assignmentInputSchema, keyIdentifier, policyInputSchema } from "./prompt-policies.js";
 import { PromptSkillStore, skillAssignmentInputSchema, skillInputSchema } from "./prompt-skills.js";
-import { signSession, verifyLiteLLMToken, verifySession, type UiSession } from "./session.js";
-import { filterSpendLogsByKey, filterSpendLogsByTeam, filterSpendLogsByTimeframe, spendLogsToCsv, statsQueryOptions, summarizeStats } from "./stats.js";
+import { SessionStore, verifyLiteLLMToken } from "./session.js";
+import { SqlStats } from "./sql-stats.js";
 
-const config = loadConfig();
-const litellm = new LiteLLMClient(config.litellmBaseUrl);
-const promptPolicies = new PromptPolicyStore(config.databaseUrl, litellm);
-const promptSkills = new PromptSkillStore(config.databaseUrl, litellm);
-const imageSupport = new ImageSupportStore(config.databaseUrl);
-const app = Fastify({ logger: true, bodyLimit: config.bodyLimitBytes });
-const sessionCookie = "maas_ui_session";
-
-await app.register(cookie);
-await app.register(formbody);
-await promptPolicies.ready();
-await promptSkills.ready();
-await imageSupport.ready();
-
-app.get("/health", async () => ({ status: "ok" }));
-
-app.post("/api/login", async (request, reply) => {
-  const body = z.object({ username: z.string().min(1), password: z.string().min(1) }).parse(request.body);
-  const login = await litellm.login(body.username, body.password);
-  const session = await verifyLiteLLMToken(login.token, config.litellmMasterKey);
-  const cookieValue = await signSession(session, config.sessionSecret);
-  reply.setCookie(sessionCookie, cookieValue, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: config.secureCookies,
-    path: "/",
-    maxAge: 60 * 60 * 8
+export async function buildApp(config: ServerConfig, pool = new pg.Pool({
+  connectionString: config.databaseUrl,
+  options: "-c timezone=UTC",
+  statement_timeout: 15_000
+}), litellm = new LiteLLMClient(config.litellmBaseUrl)) {
+  const promptPolicies = new PromptPolicyStore(pool, litellm);
+  const promptSkills = new PromptSkillStore(pool, litellm);
+  const sessions = new SessionStore(pool);
+  const stats = new SqlStats(pool);
+  const app = Fastify({
+    logger: true,
+    bodyLimit: config.bodyLimitBytes,
+    trustProxy: config.trustProxy.length ? config.trustProxy : false,
+    logController: new Fastify.LogController({ disableRequestLogging: true })
   });
-  return publicSession(session);
-});
+  const sessionCookie = "maas_ui_session";
+  const cookieOptions = { httpOnly: true, sameSite: "lax" as const, secure: config.secureCookies, path: "/" };
 
-app.post("/api/logout", async (_request, reply) => {
-  reply.clearCookie(sessionCookie, { path: "/" });
-  return { ok: true };
-});
-
-app.get("/api/session", async (request, reply) => publicSession(await requireSession(request, reply)));
-
-app.get("/api/models", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  return normalizeModelInfoResponse(await litellm.request("/model/info", session.litellmKey));
-});
-
-app.post("/api/models", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  return litellm.request("/model/new", session.litellmKey, {
-    method: "POST",
-    body: JSON.stringify(request.body || {})
-  });
-});
-
-app.post("/api/models/sync", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  return syncHuaweiModels({
-    catalogUrl: config.catalogUrl,
-    generatedDir: config.generatedDir,
-    litellm,
-    token: session.litellmKey
-  });
-});
-
-app.patch("/api/models/:modelId", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ modelId: z.string().min(1) }).parse(request.params);
-  const body = request.body as Record<string, unknown> || {};
-  const replacement = {
-    ...body,
-    model_info: {
-      ...objectField(body, "model_info"),
-      id: params.modelId,
-      db_model: true
+  app.addHook("onClose", async () => { await pool.end(); });
+  app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof z.ZodError) {
+      return reply.code(400).send({ error: error.issues.map(({ path, message }) =>
+        path.length ? `${path.join(".")}: ${message}` : message).join("; ") });
     }
-  };
-  await litellm.request("/model/delete", session.litellmKey, {
-    method: "POST",
-    body: JSON.stringify({ id: params.modelId })
+    const code = error && typeof error === "object" && "statusCode" in error ? error.statusCode : undefined;
+    const status = typeof code === "number" && code >= 400 && code <= 599 ? code : 500;
+    if (status >= 500) app.log.error({ status, name: error instanceof Error ? error.name : "Error" }, "API request failed");
+    const message = status === 500 || !(error instanceof Error) ? "Internal server error"
+      : error.message.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted]");
+    return reply.code(status).send({ error: message, code: error instanceof HttpError ? error.code : undefined });
   });
-  return litellm.request("/model/new", session.litellmKey, {
-    method: "POST",
-    body: JSON.stringify(replacement)
-  });
-});
 
-app.delete("/api/models/:modelId", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ modelId: z.string().min(1) }).parse(request.params);
-  return litellm.request("/model/delete", session.litellmKey, {
-    method: "POST",
-    body: JSON.stringify({ id: params.modelId })
-  });
-});
-
-app.get("/api/keys", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const query = new URLSearchParams(request.query as Record<string, string>);
-  if (!query.has("return_full_object")) query.set("return_full_object", "true");
-  return normalizeModelLists(await litellm.request(`/key/list?${query.toString()}`, session.litellmKey));
-});
-
-app.post("/api/keys", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const body = request.body as Record<string, unknown> || {};
-  const promptPolicyIds = stringArrayField(body, "prompt_policy_ids");
-  const promptSkillIds = stringArrayField(body, "prompt_skill_ids");
-  const metadata = await metadataForKey(null, stringField(body, "team_id"), objectField(body, "metadata"));
-  const payload: Record<string, unknown> = { ...body, metadata };
-  delete payload.prompt_policy_ids;
-  delete payload.prompt_skill_ids;
-  const result = await litellm.request<Record<string, unknown>>("/key/generate", session.litellmKey, {
-    method: "POST",
-    body: JSON.stringify(payload)
-  });
-  if (promptPolicyIds.length || promptSkillIds.length) {
-    const createdKey = await findGeneratedLiteLLMKey(session.litellmKey, result, stringField(body, "key_alias"));
-    if (createdKey) {
-      const createdKeyId = keyIdentifier(createdKey);
-      await promptPolicies.setKeyPolicyAssignments(createdKeyId, promptPolicyIds, session.litellmKey);
-      await promptSkills.setKeySkillAssignments(createdKeyId, promptSkillIds, session.litellmKey);
+  await app.register(cookie);
+  await app.register(helmet, {
+    frameguard: { action: "deny" },
+    referrerPolicy: { policy: "no-referrer" },
+    contentSecurityPolicy: {
+      directives: {
+        scriptSrc: ["'self'"], scriptSrcAttr: ["'none'"],
+        imgSrc: ["'self'", "data:", "blob:"], frameAncestors: ["'none'"],
+        connectSrc: ["'self'"], upgradeInsecureRequests: null
+      }
     }
-  }
-  return result;
-});
-
-app.patch("/api/keys/:key", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ key: z.string().min(1) }).parse(request.params);
-  const body = request.body as Record<string, unknown> || {};
-  const promptPolicyIds = stringArrayField(body, "prompt_policy_ids");
-  const promptSkillIds = stringArrayField(body, "prompt_skill_ids");
-  const existing = await findLiteLLMKey(session.litellmKey, params.key);
-  const teamId = stringField(body, "team_id") ?? (existing ? stringField(existing, "team_id") : null);
-  const requestedMetadata = body.metadata === undefined ? objectField(existing, "metadata") : objectField(body, "metadata");
-  const metadata = await metadataForKey(params.key, teamId, requestedMetadata);
-  const payload: Record<string, unknown> = { ...body, key: params.key, metadata };
-  delete payload.prompt_policy_ids;
-  delete payload.prompt_skill_ids;
-  const result = await litellm.request("/key/update", session.litellmKey, {
-    method: "POST",
-    body: JSON.stringify(payload)
   });
-  if (body.prompt_policy_ids !== undefined) {
-    await promptPolicies.setKeyPolicyAssignments(params.key, promptPolicyIds, session.litellmKey);
-  }
-  if (body.prompt_skill_ids !== undefined) {
-    await promptSkills.setKeySkillAssignments(params.key, promptSkillIds, session.litellmKey);
-  }
-  return result;
-});
-
-app.delete("/api/keys", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const body = z.object({ keys: z.array(z.string()).optional(), key_aliases: z.array(z.string()).optional() }).parse(request.body || {});
-  if (!body.keys?.length && !body.key_aliases?.length) {
-    reply.code(400);
-    throw new Error("key_required");
-  }
-  return litellm.request("/key/delete", session.litellmKey, { method: "POST", body: JSON.stringify(body) });
-});
-
-app.get("/api/teams", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  return normalizeModelLists(await litellm.request("/team/list", session.litellmKey));
-});
-
-app.post("/api/teams", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const body = request.body as Record<string, unknown> || {};
-  const promptPolicyIds = stringArrayField(body, "prompt_policy_ids");
-  const promptSkillIds = stringArrayField(body, "prompt_skill_ids");
-  const payload: Record<string, unknown> = { ...body };
-  delete payload.prompt_policy_ids;
-  delete payload.prompt_skill_ids;
-  const result = await litellm.request<Record<string, unknown>>("/team/new", session.litellmKey, { method: "POST", body: JSON.stringify(payload) });
-  if (promptPolicyIds.length || promptSkillIds.length) {
-    const teamId = stringField(result, "team_id") || await findGeneratedLiteLLMTeam(session.litellmKey, stringField(body, "team_alias"));
-    if (teamId) {
-      await promptPolicies.setTeamPolicyAssignments(teamId, promptPolicyIds, session.litellmKey);
-      await promptSkills.setTeamSkillAssignments(teamId, promptSkillIds, session.litellmKey);
-    }
-  }
-  return result;
-});
-
-app.patch("/api/teams/:teamId", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ teamId: z.string() }).parse(request.params);
-  const body = request.body as Record<string, unknown> || {};
-  const promptPolicyIds = stringArrayField(body, "prompt_policy_ids");
-  const promptSkillIds = stringArrayField(body, "prompt_skill_ids");
-  const payload: Record<string, unknown> = { ...body, team_id: params.teamId };
-  delete payload.prompt_policy_ids;
-  delete payload.prompt_skill_ids;
-  const result = await litellm.request("/team/update", session.litellmKey, {
-    method: "POST",
-    body: JSON.stringify(payload)
-  });
-  if (body.prompt_policy_ids !== undefined) {
-    await promptPolicies.setTeamPolicyAssignments(params.teamId, promptPolicyIds, session.litellmKey);
-  }
-  if (body.prompt_skill_ids !== undefined) {
-    await promptSkills.setTeamSkillAssignments(params.teamId, promptSkillIds, session.litellmKey);
-  }
-  await promptPolicies.syncAllEffectivePolicies(session.litellmKey);
-  await promptSkills.syncAllEffectiveSkills(session.litellmKey);
-  return result;
-});
-
-app.delete("/api/teams/:teamId", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ teamId: z.string() }).parse(request.params);
-  return litellm.request("/team/delete", session.litellmKey, {
-    method: "POST",
-    body: JSON.stringify({ team_ids: [params.teamId] })
-  });
-});
-
-app.get("/api/prompt-policies", async (request, reply) => {
-  await requireSession(request, reply);
-  return { policies: await promptPolicies.list() };
-});
-
-app.post("/api/prompt-policies", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  return promptPolicies.create(policyInputSchema.parse(request.body || {}), session.litellmKey);
-});
-
-app.patch("/api/prompt-policies/:policyId", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ policyId: z.string().min(1) }).parse(request.params);
-  return promptPolicies.update(params.policyId, policyInputSchema.parse(request.body || {}), session.litellmKey);
-});
-
-app.delete("/api/prompt-policies/:policyId", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ policyId: z.string().min(1) }).parse(request.params);
-  return promptPolicies.delete(params.policyId, session.litellmKey);
-});
-
-app.put("/api/prompt-policies/:policyId/assignments", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ policyId: z.string().min(1) }).parse(request.params);
-  const body = assignmentInputSchema.parse(request.body || {});
-  return promptPolicies.setAssignments(params.policyId, body.assignments, session.litellmKey);
-});
-
-app.get("/api/skills", async (request, reply) => {
-  await requireSession(request, reply);
-  return { skills: await promptSkills.list() };
-});
-
-app.post("/api/skills", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  return promptSkills.create(skillInputSchema.parse(request.body || {}), session.litellmKey);
-});
-
-app.patch("/api/skills/:skillId", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ skillId: z.string().min(1) }).parse(request.params);
-  return promptSkills.update(params.skillId, skillInputSchema.parse(request.body || {}), session.litellmKey);
-});
-
-app.delete("/api/skills/:skillId", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ skillId: z.string().min(1) }).parse(request.params);
-  return promptSkills.delete(params.skillId, session.litellmKey);
-});
-
-app.put("/api/skills/:skillId/assignments", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ skillId: z.string().min(1) }).parse(request.params);
-  const body = skillAssignmentInputSchema.parse(request.body || {});
-  return promptSkills.setAssignments(params.skillId, body.assignments, session.litellmKey);
-});
-
-app.get("/api/image-support", async (request, reply) => {
-  await requireSession(request, reply);
-  return imageSupport.get();
-});
-
-app.put("/api/image-support", async (request, reply) => {
-  await requireSession(request, reply);
-  return imageSupport.update(imageSupportInputSchema.parse(request.body || {}));
-});
-
-const searchToolSchema = z.object({
-  search_tool_name: z.string().min(1),
-  litellm_params: z.object({
-    search_provider: z.string().min(1),
-    api_key: z.string().optional(),
-    api_base: z.string().optional(),
-    timeout: z.number().positive().optional(),
-    max_retries: z.number().int().min(0).optional()
-  }).passthrough(),
-  search_tool_info: z.object({
-    description: z.string().optional()
-  }).passthrough().optional()
-});
-
-app.get("/api/search-tools", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  return litellm.request("/search_tools/list", session.litellmKey);
-});
-
-app.get("/api/search-tools/providers", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  return litellm.request("/search_tools/ui/available_providers", session.litellmKey);
-});
-
-app.post("/api/search-tools", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const searchTool = searchToolSchema.parse(request.body || {});
-  return litellm.request("/search_tools", session.litellmKey, {
-    method: "POST",
-    body: JSON.stringify({ search_tool: searchTool })
-  });
-});
-
-app.put("/api/search-tools/:searchToolId", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ searchToolId: z.string().min(1) }).parse(request.params);
-  const searchTool = searchToolSchema.parse(request.body || {});
-  return litellm.request(`/search_tools/${encodeURIComponent(params.searchToolId)}`, session.litellmKey, {
-    method: "PUT",
-    body: JSON.stringify({ search_tool: searchTool })
-  });
-});
-
-app.delete("/api/search-tools/:searchToolId", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ searchToolId: z.string().min(1) }).parse(request.params);
-  return litellm.request(`/search_tools/${encodeURIComponent(params.searchToolId)}`, session.litellmKey, {
-    method: "DELETE"
-  });
-});
-
-app.post("/api/search-tools/test-connection", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const body = z.object({
-    litellm_params: searchToolSchema.shape.litellm_params
-  }).parse(request.body || {});
-  return litellm.request("/search_tools/test_connection", session.litellmKey, {
-    method: "POST",
-    body: JSON.stringify(body)
-  });
-});
-
-app.post("/api/test/chat", async (request, reply) => {
-  await requireSession(request, reply);
-  const messageContentSchema = z.union([
-    z.string(),
-    z.array(z.union([
-      z.object({ type: z.literal("text"), text: z.string() }),
-      z.object({
-        type: z.literal("image_url"),
-        image_url: z.union([
-          z.string(),
-          z.object({ url: z.string().min(1), detail: z.string().optional() })
-        ])
-      })
-    ])).min(1)
-  ]);
-  const body = z.object({
-    api_key: z.string().min(1),
-    model: z.string().min(1),
-    messages: z.array(z.object({
-      role: z.enum(["system", "user", "assistant"]),
-      content: messageContentSchema
-    })).min(1),
-    max_tokens: z.number().int().min(1).max(8192).optional()
-  }).parse(request.body || {});
-  if (!isUsableLiteLLMApiKey(body.api_key)) {
-    reply.code(400);
-    throw new Error("Paste the full LiteLLM API key for testing. Key hashes and masked values like sk-...1234 cannot authenticate chat requests.");
-  }
+  await app.register(rateLimit, { global: false });
   try {
-    return await litellm.request("/chat/completions", body.api_key, {
-      method: "POST",
-      body: JSON.stringify({
-        model: body.model,
-        messages: body.messages,
-        max_tokens: body.max_tokens || 512
-      })
-    });
+    await sessions.ready();
+    await promptPolicies.ready();
+    await promptSkills.ready();
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Request failed";
-    if (isHuaweiProviderAuthError(message)) {
-      reply.code(502);
-      throw new Error("Huawei MaaS provider API key is missing or invalid in LiteLLM. Set HUAWEI_MAAS_API_KEY and restart the stack.");
-    }
+    await app.close();
     throw error;
   }
-});
 
-app.get("/api/stats", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const { logs, keys, teams, models, timeframe, bucket } = await fetchStatsInputs(session, request.query);
-  return summarizeStats({
-    spendLogs: logs,
-    keys,
-    teams,
-    models,
-    timeframe,
-    bucket
+  app.addHook("onRequest", async (request, reply) => {
+    if (!request.url.startsWith("/api/")) return;
+    reply.header("Cache-Control", "no-store");
+    if (request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS") return;
+    const expected = config.publicOrigin || `${config.secureCookies ? "https" : request.protocol}://${request.headers.host}`;
+    let origin: string | undefined;
+    try {
+      const source = request.headers.origin ?? request.headers.referer;
+      if (source) origin = new URL(source).origin;
+    } catch { /* A malformed origin fails the check below. */ }
+    if (!origin || origin !== expected) throw new HttpError(403, "Request must come from this UI");
   });
-});
 
-app.get("/api/stats/export.csv", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const { logs, keys } = await fetchStatsInputs(session, request.query);
-  return sendCsv(reply, "huawei-litellm-stats.csv", spendLogsToCsv({ spendLogs: logs, keys }));
-});
+  app.get("/health", async () => ({ status: "ok" }));
+  app.get("/api/config", async () => ({ litellmUiUrl: config.litellmUiUrl }));
 
-app.get("/api/stats/keys/:key", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ key: z.string().min(1) }).parse(request.params);
-  const { logs, keys, teams, models, timeframe, bucket } = await fetchStatsInputs(session, request.query);
-  return summarizeStats({
-    spendLogs: filterSpendLogsByKey(logs, params.key),
-    keys,
-    teams,
-    models,
-    timeframe,
-    bucket
+  app.post("/api/login", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async (request, reply) => {
+    const body = z.object({
+      username: z.string().trim().min(1, "Username is required"),
+      password: z.string().min(1, "Password is required")
+    }).parse(request.body ?? {});
+    const login = await litellm.login(body.username, body.password, request.ip);
+    const session = await verifyLiteLLMToken(login.token, config.litellmMasterKey);
+    await sessions.revoke(request.cookies[sessionCookie]);
+    const id = await sessions.create(session);
+    reply.setCookie(sessionCookie, id, {
+      ...cookieOptions,
+      maxAge: Math.max(0, Math.floor((session.expiresAt.getTime() - Date.now()) / 1000))
+    });
+    return publicSession(session);
   });
-});
 
-app.get("/api/stats/keys/:key/export.csv", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ key: z.string().min(1) }).parse(request.params);
-  const { logs, keys } = await fetchStatsInputs(session, request.query);
-  return sendCsv(reply, `huawei-litellm-key-${filenamePart(params.key)}-stats.csv`, spendLogsToCsv({ spendLogs: filterSpendLogsByKey(logs, params.key), keys }));
-});
-
-app.get("/api/stats/teams/:teamId", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ teamId: z.string().min(1) }).parse(request.params);
-  const { logs, keys, teams, models, timeframe, bucket } = await fetchStatsInputs(session, request.query);
-  return summarizeStats({
-    spendLogs: filterSpendLogsByTeam(logs, params.teamId),
-    keys,
-    teams,
-    models,
-    timeframe,
-    bucket
+  app.post("/api/logout", async (request, reply) => {
+    const id = request.cookies[sessionCookie];
+    const session = await sessions.get(id);
+    await sessions.revoke(id);
+    reply.clearCookie(sessionCookie, cookieOptions);
+    if (session) await revokeUpstreamSession(session.litellmKey);
+    return { ok: true };
   });
-});
 
-app.get("/api/stats/teams/:teamId/export.csv", async (request, reply) => {
-  const session = await requireSession(request, reply);
-  const params = z.object({ teamId: z.string().min(1) }).parse(request.params);
-  const { logs, keys } = await fetchStatsInputs(session, request.query);
-  return sendCsv(reply, `huawei-litellm-team-${filenamePart(params.teamId)}-stats.csv`, spendLogsToCsv({ spendLogs: filterSpendLogsByTeam(logs, params.teamId), keys }));
-});
+  app.get("/api/session", async (request, reply) => publicSession(await requireSession(request, reply, true)));
 
-if (config.nodeEnv === "production") {
-  const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const staticRoot = path.resolve(__dirname, "../../client");
-  await app.register(fastifyStatic, { root: staticRoot });
-  app.get("/sitemap.xml", async (_request, reply) => reply.code(404).send());
-  app.setNotFoundHandler(async (request, reply) => {
-    if (request.raw.url?.startsWith("/api/")) return reply.code(404).send({ error: "not_found" });
-    return reply.sendFile("index.html");
+  app.post("/api/password/change", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async (request, reply) => {
+    const session = await requireSession(request, reply, true);
+    const body = z.object({
+      current_password: z.string().min(1),
+      new_password: z.string().min(1)
+    }).parse(request.body ?? {});
+    await litellm.request("/user/password/change", session.litellmKey, {
+      method: "POST", body: JSON.stringify(body)
+    });
+    await sessions.revoke(request.cookies[sessionCookie]);
+    reply.clearCookie(sessionCookie, cookieOptions);
+    await revokeUpstreamSession(session.litellmKey);
+    return { ok: true };
   });
+
+  app.get("/api/test/models", async (request, reply) => {
+    const session = await requireSession(request, reply);
+    const response = await litellm.request("/models", session.litellmKey);
+    return { data: arrayFrom(response, "data").map((item) => ({ model_name: item.id })) };
+  });
+
+  app.get("/api/models", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    return normalizeModelInfoResponse(await litellm.request("/model/info", session.litellmKey));
+  });
+
+  app.post("/api/models", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    return litellm.request("/model/new", session.litellmKey, {
+      method: "POST",
+      body: JSON.stringify(modelInput(request.body, true))
+    });
+  });
+
+  app.post("/api/models/sync", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const client = await pool.connect();
+    try {
+      const lock = await client.query<{ acquired: boolean }>("SELECT pg_try_advisory_lock(1630137402) AS acquired");
+      if (!lock.rows[0].acquired) throw new HttpError(409, "A catalog sync is already running");
+      try {
+        return await syncHuaweiModels({
+          catalogUrl: config.catalogUrl,
+          generatedDir: config.generatedDir,
+          litellm,
+          token: session.litellmKey
+        });
+      } finally {
+        await client.query("SELECT pg_advisory_unlock(1630137402)");
+      }
+    } finally {
+      client.release();
+    }
+  });
+
+  app.patch("/api/models/:modelId", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ modelId: z.string().min(1) }).parse(request.params);
+    return litellm.request(`/model/${encodeURIComponent(params.modelId)}/update`, session.litellmKey, {
+      method: "PATCH", body: JSON.stringify(modelInput(request.body))
+    });
+  });
+
+  app.delete("/api/models/:modelId", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ modelId: z.string().min(1) }).parse(request.params);
+    return litellm.request("/model/delete", session.litellmKey, {
+      method: "POST",
+      body: JSON.stringify({ id: params.modelId })
+    });
+  });
+
+  app.get("/api/keys", async (request, reply) => {
+    const session = await requireSession(request, reply);
+    const input = z.object({
+      page: z.coerce.number().int().min(1).max(100_000).default(1),
+      size: z.coerce.number().int().min(1).max(100).default(25),
+      search: z.string().trim().max(256).optional()
+    }).parse(request.query);
+    const query = new URLSearchParams({
+      page: String(input.page), size: String(input.size), return_full_object: "true"
+    });
+    if (input.search) query.set("search", input.search);
+    if (session.userRole !== "proxy_admin") query.set("user_id", session.userId);
+    const result = await litellm.request<Record<string, unknown>>(`/key/list?${query}`, session.litellmKey);
+    const keys = arrayFrom(result, "keys", "data");
+    const teamIds = [...new Set(keys.flatMap((key) => {
+      const id = stringField(key, "team_id");
+      return id ? [id] : [];
+    }))];
+    const teams = teamIds.length ? await pool.query<{ team_id: string; team_alias: string | null }>(
+      'SELECT team_id, team_alias FROM "LiteLLM_TeamTable" WHERE team_id = ANY($1::text[])', [teamIds]
+    ) : { rows: [] };
+    const aliases = new Map(teams.rows.map((team) => [team.team_id, team.team_alias]));
+    return { ...result, keys: keys.map((key) => ({ ...key, team_alias: aliases.get(String(key.team_id)) })) };
+  });
+
+  app.post("/api/keys", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const body = request.body as Record<string, unknown> || {};
+    const promptPolicyIds = stringArrayField(body, "prompt_policy_ids");
+    const promptSkillIds = stringArrayField(body, "prompt_skill_ids");
+    const metadata = await metadataForKey(null, stringField(body, "team_id"), objectField(body, "metadata"));
+    const payload: Record<string, unknown> = { ...body, metadata };
+    delete payload.prompt_policy_ids;
+    delete payload.prompt_skill_ids;
+    const result = await litellm.request<Record<string, unknown>>("/key/generate", session.litellmKey, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+    if (promptPolicyIds.length || promptSkillIds.length) {
+      const createdKey = await findGeneratedLiteLLMKey(session.litellmKey, result);
+      if (createdKey) {
+        const createdKeyId = keyIdentifier(createdKey);
+        await promptPolicies.setKeyPolicyAssignments(createdKeyId, promptPolicyIds, session.litellmKey);
+        await promptSkills.setKeySkillAssignments(createdKeyId, promptSkillIds, session.litellmKey);
+      }
+    }
+    return result;
+  });
+
+  app.patch("/api/keys/:key", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ key: z.string().min(1) }).parse(request.params);
+    const body = request.body as Record<string, unknown> || {};
+    const promptPolicyIds = stringArrayField(body, "prompt_policy_ids");
+    const promptSkillIds = stringArrayField(body, "prompt_skill_ids");
+    const existing = await litellm.keyInfo(session.litellmKey, params.key);
+    if (existing.deleted_at) throw new HttpError(404, "Key no longer exists");
+    const teamId = body.team_id === undefined ? stringField(existing, "team_id") : stringField(body, "team_id");
+    const requestedMetadata = mergeEditedMetadata(objectField(existing, "metadata"), objectField(body, "metadata"));
+    const metadata = await metadataForKey(params.key, teamId, requestedMetadata);
+    const payload: Record<string, unknown> = { ...body, key: params.key, metadata };
+    delete payload.prompt_policy_ids;
+    delete payload.prompt_skill_ids;
+    const result = await litellm.request("/key/update", session.litellmKey, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+    if (body.prompt_policy_ids !== undefined) {
+      await promptPolicies.setKeyPolicyAssignments(params.key, promptPolicyIds, session.litellmKey);
+    }
+    if (body.prompt_skill_ids !== undefined) {
+      await promptSkills.setKeySkillAssignments(params.key, promptSkillIds, session.litellmKey);
+    }
+    return result;
+  });
+
+  app.delete("/api/keys", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const body = z.object({ keys: z.array(z.string()).optional(), key_aliases: z.array(z.string()).optional() }).parse(request.body || {});
+    if (!body.keys?.length && !body.key_aliases?.length) {
+      throw new HttpError(400, "Select a key to delete");
+    }
+    return litellm.request("/key/delete", session.litellmKey, { method: "POST", body: JSON.stringify(body) });
+  });
+
+  app.get("/api/teams", async (request, reply) => {
+    const session = await requireSession(request, reply);
+    return litellm.request("/team/list", session.litellmKey);
+  });
+
+  app.post("/api/teams", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const body = request.body as Record<string, unknown> || {};
+    const promptPolicyIds = stringArrayField(body, "prompt_policy_ids");
+    const promptSkillIds = stringArrayField(body, "prompt_skill_ids");
+    const payload: Record<string, unknown> = { ...body };
+    delete payload.prompt_policy_ids;
+    delete payload.prompt_skill_ids;
+    const result = await litellm.request<Record<string, unknown>>("/team/new", session.litellmKey, { method: "POST", body: JSON.stringify(payload) });
+    if (promptPolicyIds.length || promptSkillIds.length) {
+      const teamId = stringField(result, "team_id") || await findGeneratedLiteLLMTeam(session.litellmKey, stringField(body, "team_alias"));
+      if (teamId) {
+        await promptPolicies.setTeamPolicyAssignments(teamId, promptPolicyIds, session.litellmKey);
+        await promptSkills.setTeamSkillAssignments(teamId, promptSkillIds, session.litellmKey);
+      }
+    }
+    return result;
+  });
+
+  app.patch("/api/teams/:teamId", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ teamId: z.string() }).parse(request.params);
+    const body = request.body as Record<string, unknown> || {};
+    const promptPolicyIds = stringArrayField(body, "prompt_policy_ids");
+    const promptSkillIds = stringArrayField(body, "prompt_skill_ids");
+    const payload: Record<string, unknown> = { ...body, team_id: params.teamId };
+    if (body.metadata !== undefined) {
+      const info = await litellm.request<Record<string, unknown>>(
+        `/team/info?${new URLSearchParams({ team_id: params.teamId })}`, session.litellmKey
+      );
+      payload.metadata = mergeEditedMetadata(objectField(objectField(info, "team_info"), "metadata"), objectField(body, "metadata"));
+    }
+    delete payload.prompt_policy_ids;
+    delete payload.prompt_skill_ids;
+    const result = await litellm.request("/team/update", session.litellmKey, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+    if (body.prompt_policy_ids !== undefined) {
+      await promptPolicies.setTeamPolicyAssignments(params.teamId, promptPolicyIds, session.litellmKey);
+    }
+    if (body.prompt_skill_ids !== undefined) {
+      await promptSkills.setTeamSkillAssignments(params.teamId, promptSkillIds, session.litellmKey);
+    }
+    return result;
+  });
+
+  app.delete("/api/teams/:teamId", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ teamId: z.string() }).parse(request.params);
+    return litellm.request("/team/delete", session.litellmKey, {
+      method: "POST",
+      body: JSON.stringify({ team_ids: [params.teamId] })
+    });
+  });
+
+  app.get("/api/prompt-policies", async (request, reply) => {
+    await requireAdmin(request, reply);
+    return { policies: await promptPolicies.list() };
+  });
+
+  app.post("/api/prompt-policies", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    return promptPolicies.create(policyInputSchema.parse(request.body || {}), session.litellmKey, assignmentInputSchema.partial().parse(request.body || {}).assignments);
+  });
+
+  app.patch("/api/prompt-policies/:policyId", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ policyId: z.string().min(1) }).parse(request.params);
+    return promptPolicies.update(params.policyId, policyInputSchema.parse(request.body || {}), session.litellmKey, assignmentInputSchema.partial().parse(request.body || {}).assignments);
+  });
+
+  app.delete("/api/prompt-policies/:policyId", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ policyId: z.string().min(1) }).parse(request.params);
+    return promptPolicies.delete(params.policyId, session.litellmKey);
+  });
+
+  app.put("/api/prompt-policies/:policyId/assignments", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ policyId: z.string().min(1) }).parse(request.params);
+    const body = assignmentInputSchema.parse(request.body || {});
+    return promptPolicies.setAssignments(params.policyId, body.assignments, session.litellmKey);
+  });
+
+  app.get("/api/skills", async (request, reply) => {
+    await requireAdmin(request, reply);
+    return { skills: await promptSkills.list() };
+  });
+
+  app.post("/api/skills", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    return promptSkills.create(skillInputSchema.parse(request.body || {}), session.litellmKey, skillAssignmentInputSchema.partial().parse(request.body || {}).assignments);
+  });
+
+  app.patch("/api/skills/:skillId", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ skillId: z.string().min(1) }).parse(request.params);
+    return promptSkills.update(params.skillId, skillInputSchema.parse(request.body || {}), session.litellmKey, skillAssignmentInputSchema.partial().parse(request.body || {}).assignments);
+  });
+
+  app.delete("/api/skills/:skillId", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ skillId: z.string().min(1) }).parse(request.params);
+    return promptSkills.delete(params.skillId, session.litellmKey);
+  });
+
+  app.put("/api/skills/:skillId/assignments", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ skillId: z.string().min(1) }).parse(request.params);
+    const body = skillAssignmentInputSchema.parse(request.body || {});
+    return promptSkills.setAssignments(params.skillId, body.assignments, session.litellmKey);
+  });
+
+  const searchToolSchema = z.object({
+    search_tool_name: z.string().min(1),
+    litellm_params: z.object({
+      search_provider: z.string().min(1),
+      api_key: z.string().optional(),
+      api_base: z.string().optional(),
+      timeout: z.number().positive().optional(),
+      max_retries: z.number().int().min(0).optional()
+    }).passthrough(),
+    search_tool_info: z.object({
+      description: z.string().optional()
+    }).passthrough().optional()
+  });
+
+  app.get("/api/search-tools", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    return litellm.request("/search_tools/list", session.litellmKey);
+  });
+
+  app.get("/api/search-tools/providers", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    return litellm.request("/search_tools/ui/available_providers", session.litellmKey);
+  });
+
+  app.post("/api/search-tools", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const searchTool = searchToolSchema.parse(request.body || {});
+    return litellm.request("/search_tools", session.litellmKey, {
+      method: "POST",
+      body: JSON.stringify({ search_tool: searchTool })
+    });
+  });
+
+  app.put("/api/search-tools/:searchToolId", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ searchToolId: z.string().min(1) }).parse(request.params);
+    const searchTool = searchToolSchema.parse(request.body || {});
+    return litellm.request(`/search_tools/${encodeURIComponent(params.searchToolId)}`, session.litellmKey, {
+      method: "PUT",
+      body: JSON.stringify({ search_tool: searchTool })
+    });
+  });
+
+  app.delete("/api/search-tools/:searchToolId", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const params = z.object({ searchToolId: z.string().min(1) }).parse(request.params);
+    return litellm.request(`/search_tools/${encodeURIComponent(params.searchToolId)}`, session.litellmKey, {
+      method: "DELETE"
+    });
+  });
+
+  app.post("/api/search-tools/test-connection", async (request, reply) => {
+    const session = await requireAdmin(request, reply);
+    const body = z.object({
+      litellm_params: searchToolSchema.shape.litellm_params
+    }).parse(request.body || {});
+    return litellm.request("/search_tools/test_connection", session.litellmKey, {
+      method: "POST",
+      body: JSON.stringify(body)
+    });
+  });
+
+  app.post("/api/test/chat", async (request, reply) => {
+    await requireSession(request, reply);
+    const messageContentSchema = z.union([
+      z.string(),
+      z.array(z.union([
+        z.object({ type: z.literal("text"), text: z.string() }),
+        z.object({
+          type: z.literal("image_url"),
+          image_url: z.union([
+            z.string(),
+            z.object({ url: z.string().min(1), detail: z.string().optional() })
+          ])
+        })
+      ])).min(1)
+    ]);
+    const body = z.object({
+      api_key: z.string().min(1),
+      model: z.string().min(1),
+      messages: z.array(z.object({
+        role: z.enum(["system", "user", "assistant"]),
+        content: messageContentSchema
+      })).min(1),
+      max_tokens: z.number().int().min(1).max(8192).optional()
+    }).parse(request.body || {});
+    if (!isUsableLiteLLMApiKey(body.api_key)) {
+      throw new HttpError(400, "Paste the full LiteLLM API key for testing. Key hashes and masked values like sk-...1234 cannot authenticate chat requests.");
+    }
+    try {
+      return await litellm.request("/chat/completions", body.api_key, {
+        method: "POST",
+        body: JSON.stringify({
+          model: body.model,
+          messages: body.messages,
+          max_tokens: body.max_tokens || 512
+        })
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Request failed";
+      if (message.includes("ModelArts.81004")) {
+        throw new HttpError(403, "This model is not enabled for the Huawei MaaS account. Enable it in ModelArts or select another model.");
+      }
+      if (isHuaweiProviderAuthError(message)) {
+        throw new HttpError(502, "Huawei MaaS provider API key is missing or invalid in LiteLLM. Set HUAWEI_MAAS_API_KEY and restart the stack.");
+      }
+      throw error;
+    }
+  });
+
+  for (const [suffix, field] of [["", null], ["/keys/:id", "key"], ["/teams/:id", "team"]] as const) {
+    app.get(`/api/stats${suffix}`, async (request, reply) => {
+      const session = await requireSession(request, reply);
+      const route = field ? { [field]: z.object({ id: z.string().min(1) }).parse(request.params).id } : {};
+      return stats.read(request.query, session, route);
+    });
+    app.get(`/api/stats${suffix}/export.csv`, async (request, reply) => {
+      const session = await requireSession(request, reply);
+      const id = field ? z.object({ id: z.string().min(1) }).parse(request.params).id : "";
+      const csv = await stats.read(request.query, session, field ? { [field]: id } : {}, true);
+      return sendCsv(reply, `huawei-litellm-${id ? filenamePart(id) + "-" : ""}stats.csv`, csv);
+    });
+  }
+
+  if (config.nodeEnv === "production") {
+    const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    const staticRoot = path.resolve(__dirname, "../../client");
+    await app.register(fastifyStatic, { root: staticRoot });
+    app.get("/sitemap.xml", async (_request, reply) => reply.code(404).send());
+    app.setNotFoundHandler(async (request, reply) => {
+      if (request.raw.url?.startsWith("/api/")) return reply.code(404).send({ error: "not_found" });
+      return reply.sendFile("index.html");
+    });
+  }
+
+  return app;
+
+  async function requireSession(request: FastifyRequest, reply: FastifyReply, allowPasswordChange = false) {
+    const session = await sessions.get(request.cookies[sessionCookie]);
+    if (!session) {
+      reply.clearCookie(sessionCookie, cookieOptions);
+      throw new HttpError(401, "Your session has expired. Sign in again.", "session_expired");
+    }
+    if (session.requiresPasswordChange && !allowPasswordChange) {
+      throw new HttpError(403, "Your password must be changed before continuing", "password_change_required");
+    }
+    return session;
+  }
+
+  async function requireAdmin(request: FastifyRequest, reply: FastifyReply) {
+    const session = await requireSession(request, reply);
+    if (session.userRole !== "proxy_admin") throw new HttpError(403, "Proxy administrator access is required");
+    return session;
+  }
+
+  async function revokeUpstreamSession(key: string) {
+    try {
+      await litellm.request("/session/logout", key, { method: "POST", signal: AbortSignal.timeout(3_000) });
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.statusCode >= 500) app.log.warn("Could not revoke upstream UI session");
+    }
+  }
+
+  async function metadataForKey(keyId: string | null, teamId: string | null, existingMetadata: Record<string, unknown> | null | undefined) {
+    const withPolicies = await promptPolicies.metadataForKey(keyId, teamId, existingMetadata);
+    return promptSkills.metadataForKey(keyId, teamId, withPolicies);
+  }
+
+  async function findGeneratedLiteLLMKey(litellmKey: string, result: Record<string, unknown>) {
+    const key = stringField(result, "token") || stringField(result, "key");
+    if (!key) throw new HttpError(502, "LiteLLM did not return the generated key");
+    return litellm.keyInfo(litellmKey, key);
+  }
+
+  function isHuaweiProviderAuthError(message: string) {
+    return (
+      message.includes("ModelArts.81003") ||
+      message.includes("Invalid authorization header") ||
+      message.includes("Huawei MaaS provider API key")
+    );
+  }
+
+  function isUsableLiteLLMApiKey(value: string): boolean {
+    const key = value.trim();
+    return key.startsWith("sk-") && !key.includes("...") && key.length > 8;
+  }
+
+  async function findGeneratedLiteLLMTeam(litellmKey: string, alias: string | null): Promise<string | null> {
+    if (!alias) return null;
+    const response = await litellm.request<unknown>("/team/list", litellmKey);
+    return arrayFrom(response, "teams", "data")
+      .map((row) => stringField(row, "team_alias") === alias ? stringField(row, "team_id") : null)
+      .find((id): id is string => Boolean(id)) || null;
+  }
 }
 
-app.setErrorHandler((error, _request, reply) => {
-  app.log.error(error);
-  const message = error instanceof Error ? error.message : "internal_error";
-  const maybeStatus = typeof error === "object" && error !== null && "statusCode" in error ? Number(error.statusCode) : undefined;
-  const statusCode = error instanceof z.ZodError ? 400 : maybeStatus || 500;
-  reply.code(statusCode).send({ error: message });
-});
-
-await app.listen({ host: "0.0.0.0", port: config.port });
-
-async function requireSession(request: FastifyRequest, reply: FastifyReply): Promise<UiSession> {
-  const token = request.cookies[sessionCookie];
-  if (!token) {
-    reply.code(401);
-    throw new Error("not_authenticated");
+function mergeEditedMetadata(existing: Record<string, unknown>, incoming: Record<string, unknown>) {
+  const result = { ...existing, ...incoming };
+  for (const key of ["huawei_token_budget", "huawei_time_access", "huawei_web_search", "huawei_image_support"]) {
+    if (result[key] === null) delete result[key];
   }
+  return result;
+}
+
+function modelInput(raw: unknown, creating = false) {
+  const body = z.record(z.string(), z.unknown()).parse(raw ?? {});
+  const info = objectField(body, "model_info");
+  delete info.huawei_catalog_managed;
+  if (!creating) delete info.id;
+  if (body.model_info !== undefined) body.model_info = info;
+  return body;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const config = loadConfig();
+  const app = await buildApp(config);
   try {
-    return await verifySession(token, config.sessionSecret);
-  } catch {
-    reply.clearCookie(sessionCookie, { path: "/" });
-    reply.code(401);
-    throw new Error("not_authenticated");
+    await app.listen({ host: "0.0.0.0", port: config.port });
+  } catch (error) {
+    await app.close();
+    throw error;
   }
-}
-
-async function fetchStatsInputs(session: UiSession, rawQuery: unknown): Promise<{
-  logs: Array<Record<string, unknown>>;
-  keys: Array<Record<string, unknown>>;
-  teams: Array<Record<string, unknown>>;
-  models: Array<Record<string, unknown>>;
-  timeframe: ReturnType<typeof statsQueryOptions>["timeframe"];
-  bucket: ReturnType<typeof statsQueryOptions>["bucket"];
-}> {
-  const { timeframe, bucket, passthrough } = statsQueryOptions(rawQuery);
-  const [logs, keys, teams, models] = await Promise.all([
-    litellm.request<unknown>(`/spend/logs?${passthrough.toString()}`, session.litellmKey),
-    litellm.request<unknown>("/key/list?page=1&size=100&return_full_object=true", session.litellmKey),
-    litellm.request<unknown>("/team/list", session.litellmKey),
-    litellm.request<unknown>("/model/info", session.litellmKey)
-  ]);
-  const spendLogs = filterSpendLogsByTimeframe(arrayFrom(logs, "data", "logs", "spend_logs"), timeframe);
-  return {
-    logs: spendLogs,
-    keys: arrayFrom(keys, "keys", "data"),
-    teams: arrayFrom(teams, "teams", "data"),
-    models: arrayFrom(normalizeModelInfoResponse(models), "data"),
-    timeframe,
-    bucket
-  };
-}
-
-async function findLiteLLMKey(litellmKey: string, key: string): Promise<Record<string, unknown> | null> {
-  const response = await litellm.request<unknown>("/key/list?page=1&size=100&return_full_object=true", litellmKey);
-  for (const row of arrayFrom(response, "keys", "data")) {
-    if (keyIdentifier(row) === key) return row;
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    process.once(signal, () => { void app.close().catch(() => { process.exitCode = 1; }); });
   }
-  return null;
-}
-
-async function metadataForKey(keyId: string | null, teamId: string | null, existingMetadata: Record<string, unknown> | null | undefined) {
-  const withPolicies = await promptPolicies.metadataForKey(keyId, teamId, existingMetadata);
-  return promptSkills.metadataForKey(keyId, teamId, withPolicies);
-}
-
-async function findGeneratedLiteLLMKey(litellmKey: string, result: Record<string, unknown>, alias: string | null): Promise<Record<string, unknown> | null> {
-  const response = await litellm.request<unknown>("/key/list?page=1&size=100&return_full_object=true", litellmKey);
-  const rows = arrayFrom(response, "keys", "data");
-  for (const row of rows) {
-    const id = keyIdentifier(row);
-    if (id && (id === stringField(result, "key") || id === stringField(result, "token") || id === stringField(result, "key_name"))) return row;
-  }
-  if (alias) {
-    return rows.find((row) => stringField(row, "key_alias") === alias) || null;
-  }
-  return null;
-}
-
-function isHuaweiProviderAuthError(message: string) {
-  return (
-    message.includes("ModelArts.81003") ||
-    message.includes("Invalid authorization header") ||
-    message.includes("Huawei MaaS provider API key")
-  );
-}
-
-function isUsableLiteLLMApiKey(value: string): boolean {
-  const key = value.trim();
-  return key.startsWith("sk-") && !key.includes("...") && key.length > 8;
-}
-
-async function findGeneratedLiteLLMTeam(litellmKey: string, alias: string | null): Promise<string | null> {
-  if (!alias) return null;
-  const response = await litellm.request<unknown>("/team/list", litellmKey);
-  return arrayFrom(response, "teams", "data")
-    .map((row) => stringField(row, "team_alias") === alias ? stringField(row, "team_id") : null)
-    .find((id): id is string => Boolean(id)) || null;
 }

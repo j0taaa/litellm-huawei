@@ -2,70 +2,45 @@ import { useState } from "react";
 import { Activity, BarChart3, DollarSign, KeyRound, Layers3, Users } from "lucide-react";
 import type { StatsSummary, StatsTimeBucket, StatsTimeframe } from "../../shared/types";
 import { useResource } from "../api";
-import { Breakdown, EmptyState, Header, Metric, PaginatedDataTable, StatsActions, StatsCharts, UsageOverTimeCharts } from "../components";
+import { Breakdown, EmptyState, Header, Metric, RecentLogs, ResourceError, StatsActions, StatsCharts, UsageOverTimeCharts } from "../components";
 import type { RoutePath } from "../types";
 import { currency } from "../utils";
 
-export function StatsPage({ onNavigate }: { onNavigate: (path: RoutePath) => void }) {
+type StatsProps = {
+  scope?: { type: "key" | "team"; id: string };
+  onBack?: () => void;
+  onNavigate?: (path: RoutePath) => void;
+};
+
+export function StatsPage({ scope, onNavigate, onBack }: StatsProps) {
   const [timeframe, setTimeframe] = useState<StatsTimeframe>("7d");
   const [bucket, setBucket] = useState<StatsTimeBucket>("day");
-  const query = statsQuery(timeframe, bucket);
-  const { data, loading, reload } = useResource<StatsSummary>("/api/stats");
-  const { data: timeData, reload: reloadTimeData } = useResource<StatsSummary>(`/api/stats?${query}`);
-  return (
-    <section>
-      <Header
-        icon={<BarChart3 size={22} />}
-        title="Stats"
-        tone="green"
-        action={<div className="header-actions"><StatsActions exportHref="/api/stats/export.csv" onRefresh={() => {
-          reload();
-          reloadTimeData();
-        }} /></div>}
-      />
-      {loading || !data ? <EmptyState text="Loading stats" /> : (
-        <>
-          <div className="metrics">
-            <Metric icon={<DollarSign size={18} />} tone="green" label="Spend" value={currency(data.totals.spend)} />
-            <Metric icon={<Activity size={18} />} tone="blue" label="Requests" value={String(data.totals.requests)} />
-            <Metric icon={<KeyRound size={18} />} tone="amber" label="Keys" value={String(data.totals.keys)} />
-            <Metric icon={<Users size={18} />} tone="violet" label="Teams" value={String(data.totals.teams)} />
-            <Metric icon={<Layers3 size={18} />} tone="rose" label="Models" value={String(data.totals.models)} />
-          </div>
-          <StatsCharts spendTitle="Spend by team" spendRows={data.byTeam} modelRows={data.byModel} keyRows={data.byKey} />
-          <div className="grid3">
-            <Breakdown icon={<Layers3 size={16} />} tone="rose" title="By model" rows={data.byModel} />
-            <Breakdown icon={<KeyRound size={16} />} tone="amber" title="By key" rows={data.byKey} onRowClick={(row) => onNavigate(`/stats/keys/${encodeURIComponent(row.id || row.name)}`)} />
-            <Breakdown icon={<Users size={16} />} tone="violet" title="By team" rows={data.byTeam} onRowClick={(row) => onNavigate(`/stats/teams/${encodeURIComponent(row.id || row.name)}`)} />
-          </div>
-          <PaginatedDataTable icon={<Activity size={16} />} title="Recent spend logs" rows={data.recent} columns={["startTime", "model", "api_key", "team_id", "spend"]} />
-          <UsageOverTimeCharts rows={timeData?.timeSeries || []} controls={
-            <StatsTimeframeControls timeframe={timeframe} bucket={bucket} onTimeframeChange={(next) => {
-              setTimeframe(next);
-              setBucket(defaultBucket(next));
-            }} onBucketChange={setBucket} />
-          } />
-        </>
-      )}
-    </section>
-  );
-}
-
-function StatsTimeframeControls({
-  timeframe,
-  bucket,
-  onTimeframeChange,
-  onBucketChange
-}: {
-  timeframe: StatsTimeframe;
-  bucket: StatsTimeBucket;
-  onTimeframeChange: (value: StatsTimeframe) => void;
-  onBucketChange: (value: StatsTimeBucket) => void;
-}) {
-  return (
+  const [zone, setZone] = useState("utc");
+  const [includeNonLlm, setIncludeNonLlm] = useState(false);
+  const [page, setPage] = useState(1);
+  const zoneLabel = zone === "utc8" ? "UTC+8" : "UTC";
+  const query = new URLSearchParams({ timeframe, bucket, zone, includeNonLlm: String(includeNonLlm), page: String(page) });
+  const path = "/api/stats" + (scope ? `/${scope.type}s/${encodeURIComponent(scope.id)}` : "");
+  const { data, loading, error, reload } = useResource<StatsSummary>(`${path}?${query}`);
+  const title = scope?.type === "key" ? "Key stats" : scope?.type === "team" ? "Team stats" : "Stats";
+  return <section>
+    <Header icon={scope?.type === "key" ? <KeyRound size={22} /> : scope?.type === "team" ? <Users size={22} /> : <BarChart3 size={22} />}
+      title={title} tone={scope?.type === "key" ? "amber" : scope?.type === "team" ? "violet" : "green"}
+      action={<div className="header-actions">
+        {onBack && <button className="secondary" onClick={onBack}>Back to stats</button>}
+        <StatsActions exportHref={`${path}/export.csv?${query}`} onRefresh={reload} />
+      </div>} />
+    {scope && <div className="detail-heading">
+      <span className="muted">{scope.type === "team" ? "Team" : "API key"}</span><code>{scope.id}</code>
+    </div>}
     <div className="stats-controls">
       <label>Timeframe
-        <select value={timeframe} onChange={(event) => onTimeframeChange(event.target.value as StatsTimeframe)}>
+        <select value={timeframe} onChange={(event) => {
+          const next = event.target.value as StatsTimeframe;
+          setTimeframe(next);
+          setBucket(({ "24h": "hour", "7d": "day", "30d": "day", "90d": "week", all: "month" } as const)[next]);
+          setPage(1);
+        }}>
           <option value="24h">Last 24 hours</option>
           <option value="7d">Last 7 days</option>
           <option value="30d">Last 30 days</option>
@@ -74,98 +49,49 @@ function StatsTimeframeControls({
         </select>
       </label>
       <label>Group by
-        <select value={bucket} onChange={(event) => onBucketChange(event.target.value as StatsTimeBucket)}>
-          <option value="hour">Hour</option>
-          <option value="day">Day</option>
-          <option value="week">Week</option>
-          <option value="month">Month</option>
+        <select value={bucket} onChange={(event) => { setBucket(event.target.value as StatsTimeBucket); setPage(1); }}>
+          <option value="hour">Hour</option><option value="day">Day</option>
+          <option value="week">Week</option><option value="month">Month</option>
         </select>
       </label>
+      <label>Time zone
+        <select value={zone} onChange={(event) => { setZone(event.target.value); setPage(1); }}>
+          <option value="utc">UTC</option><option value="utc8">UTC+8</option>
+        </select>
+      </label>
+      <label className="toggle-row"><input type="checkbox" checked={includeNonLlm}
+        onChange={(event) => { setIncludeNonLlm(event.target.checked); setPage(1); }} /> Include non-LLM requests</label>
     </div>
-  );
-}
-
-function statsQuery(timeframe: StatsTimeframe, bucket: StatsTimeBucket): string {
-  return new URLSearchParams({ timeframe, bucket }).toString();
-}
-
-function defaultBucket(timeframe: StatsTimeframe): StatsTimeBucket {
-  if (timeframe === "24h") return "hour";
-  if (timeframe === "90d") return "week";
-  if (timeframe === "all") return "month";
-  return "day";
+    {error ? <ResourceError error={error} retry={reload} /> : loading || !data ? <EmptyState text="Loading stats" /> :
+      <>
+        <div className="metrics">
+          <Metric icon={<DollarSign size={18} />} tone="green" label="Spend" value={currency(data.totals.spend)} />
+          <Metric icon={<Activity size={18} />} tone="blue" label="Requests" value={data.totals.requests.toLocaleString()} />
+          <Metric icon={<KeyRound size={18} />} tone="amber" label="Keys" value={data.totals.keys.toLocaleString()} />
+          <Metric icon={<Users size={18} />} tone="violet" label="Teams" value={data.totals.teams.toLocaleString()} />
+          <Metric icon={<Layers3 size={18} />} tone="rose" label="Models" value={data.totals.models.toLocaleString()} />
+        </div>
+        <StatsCharts spendTitle={scope?.type === "key" ? "Key spend by model" : scope?.type === "team" ? "Team spend by key" : "Spend by team"}
+          spendRows={scope?.type === "key" ? data.byModel : scope?.type === "team" ? data.byKey : data.byTeam}
+          modelRows={data.byModel} keyRows={data.byKey} />
+        <div className="grid3">
+          <Breakdown icon={<Layers3 size={16} />} tone="rose" title="By model" rows={data.byModel} />
+          <Breakdown icon={<KeyRound size={16} />} tone="amber" title="By key" rows={data.byKey}
+            onRowClick={onNavigate && ((row) => onNavigate(`/stats/keys/${encodeURIComponent(row.id || row.name)}`))} />
+          <Breakdown icon={<Users size={16} />} tone="violet" title="By team" rows={data.byTeam}
+            onRowClick={onNavigate && ((row) => onNavigate(`/stats/teams/${encodeURIComponent(row.id || row.name)}`))} />
+        </div>
+        <RecentLogs title={scope ? `Recent ${scope.type} spend logs` : "Recent spend logs"}
+          rows={data.recent} total={data.recentTotal ?? data.recent.length} page={page} onPage={setPage} zone={zoneLabel} />
+        <UsageOverTimeCharts rows={data.timeSeries} zone={zoneLabel} />
+      </>}
+  </section>;
 }
 
 export function KeyStatsPage({ keyId, onBack }: { keyId: string; onBack: () => void }) {
-  const { data, loading, reload } = useResource<StatsSummary>(`/api/stats/keys/${encodeURIComponent(keyId)}`);
-  const exportHref = `/api/stats/keys/${encodeURIComponent(keyId)}/export.csv`;
-  return (
-    <section>
-      <Header
-        icon={<KeyRound size={22} />}
-        title="Key stats"
-        tone="amber"
-        action={<div className="header-actions"><button className="secondary" onClick={onBack}>Back to stats</button><StatsActions exportHref={exportHref} onRefresh={reload} /></div>}
-      />
-      <div className="detail-heading">
-        <span className="muted">API key</span>
-        <code>{keyId}</code>
-      </div>
-      {loading || !data ? <EmptyState text="Loading key stats" /> : (
-        <>
-          <div className="metrics">
-            <Metric icon={<DollarSign size={18} />} tone="green" label="Spend" value={currency(data.totals.spend)} />
-            <Metric icon={<Activity size={18} />} tone="blue" label="Requests" value={String(data.totals.requests)} />
-            <Metric icon={<Layers3 size={18} />} tone="rose" label="Models" value={String(data.byModel.length)} />
-            <Metric icon={<Users size={18} />} tone="violet" label="Teams" value={String(data.byTeam.length)} />
-            <Metric icon={<KeyRound size={18} />} tone="amber" label="Key rows" value={String(data.byKey.length)} />
-          </div>
-          <StatsCharts spendTitle="Key spend by model" spendRows={data.byModel} modelRows={data.byModel} keyRows={data.byKey} />
-          <div className="grid3">
-            <Breakdown icon={<Layers3 size={16} />} tone="rose" title="Models" rows={data.byModel} />
-            <Breakdown icon={<Users size={16} />} tone="violet" title="Teams" rows={data.byTeam} />
-            <Breakdown icon={<Activity size={16} />} tone="blue" title="Requests" rows={data.byKey} />
-          </div>
-          <PaginatedDataTable icon={<Activity size={16} />} title="Recent key spend logs" rows={data.recent} columns={["startTime", "model", "api_key", "team_id", "spend"]} />
-        </>
-      )}
-    </section>
-  );
+  return <StatsPage key={keyId} scope={{ type: "key", id: keyId }} onBack={onBack} />;
 }
 
 export function TeamStatsPage({ teamId, onBack }: { teamId: string; onBack: () => void }) {
-  const { data, loading, reload } = useResource<StatsSummary>(`/api/stats/teams/${encodeURIComponent(teamId)}`);
-  const exportHref = `/api/stats/teams/${encodeURIComponent(teamId)}/export.csv`;
-  return (
-    <section>
-      <Header
-        icon={<Users size={22} />}
-        title="Team stats"
-        tone="violet"
-        action={<div className="header-actions"><button className="secondary" onClick={onBack}>Back to stats</button><StatsActions exportHref={exportHref} onRefresh={reload} /></div>}
-      />
-      <div className="detail-heading">
-        <span className="muted">Team</span>
-        <code>{teamId}</code>
-      </div>
-      {loading || !data ? <EmptyState text="Loading team stats" /> : (
-        <>
-          <div className="metrics">
-            <Metric icon={<DollarSign size={18} />} tone="green" label="Spend" value={currency(data.totals.spend)} />
-            <Metric icon={<Activity size={18} />} tone="blue" label="Requests" value={String(data.totals.requests)} />
-            <Metric icon={<Layers3 size={18} />} tone="rose" label="Models" value={String(data.byModel.length)} />
-            <Metric icon={<KeyRound size={18} />} tone="amber" label="Keys" value={String(data.byKey.length)} />
-            <Metric icon={<Users size={18} />} tone="violet" label="Team rows" value={String(data.byTeam.length)} />
-          </div>
-          <StatsCharts spendTitle="Team spend by key" spendRows={data.byKey} modelRows={data.byModel} keyRows={data.byKey} />
-          <div className="grid3">
-            <Breakdown icon={<Layers3 size={16} />} tone="rose" title="Models" rows={data.byModel} />
-            <Breakdown icon={<KeyRound size={16} />} tone="amber" title="Keys" rows={data.byKey} />
-            <Breakdown icon={<Activity size={16} />} tone="blue" title="Requests" rows={data.byTeam} />
-          </div>
-          <PaginatedDataTable icon={<Activity size={16} />} title="Recent team spend logs" rows={data.recent} columns={["startTime", "model", "api_key", "team_id", "spend"]} />
-        </>
-      )}
-    </section>
-  );
+  return <StatsPage key={teamId} scope={{ type: "team", id: teamId }} onBack={onBack} />;
 }

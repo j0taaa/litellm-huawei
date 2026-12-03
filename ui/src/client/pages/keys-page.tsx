@@ -1,21 +1,26 @@
 import { useState } from "react";
 import { CalendarClock, Copy, KeyRound, Pencil, Plus, Power, RefreshCcw, Trash2 } from "lucide-react";
 import type { ApiKeyListRow, ApiKeyRow, ModelInfo, PromptPolicy, PromptSkill, SearchTool, TeamRow } from "../../shared/types";
-import { api, useResource } from "../api";
-import { EmptyState, Header, Modal, StatusBadge } from "../components";
+import { api, messageFor, useKeys, useResource } from "../api";
+import { EmptyState, Header, ResourceError, Modal, Pagination, StatusBadge } from "../components";
 import { defaultKeyForm, keyFormFromRow, keyIdentifier, keyPayload, normalizeKeyRow, timezones, weekDays } from "../form-state";
 import { ImageAnalysisControls } from "../image-analysis-controls";
 import type { DurationUnit, KeyFormState } from "../types";
 import { currency, mask, toggleValue } from "../utils";
 import { WebSearchControls } from "../web-search-controls";
 
-export function KeysPage() {
-  const { data, loading, reload } = useResource<{ keys?: ApiKeyListRow[]; data?: ApiKeyListRow[] }>("/api/keys?page=1&size=100");
-  const models = useResource<{ data?: ModelInfo[] }>("/api/models");
-  const teamsResource = useResource<TeamRow[] | { teams?: TeamRow[]; data?: TeamRow[] }>("/api/teams");
-  const policiesResource = useResource<{ policies: PromptPolicy[] }>("/api/prompt-policies");
-  const skillsResource = useResource<{ skills: PromptSkill[] }>("/api/skills");
-  const searchToolsResource = useResource<{ search_tools?: SearchTool[] }>("/api/search-tools");
+export function KeysPage({ isAdmin }: { isAdmin: boolean }) {
+  const [mutationError, setMutationError] = useState("");
+
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState("");
+  const { data, loading, error: loadError, reload } = useKeys(page, search);
+  const totalPages = Math.max(1, data?.total_pages ?? page);
+  const models = useResource<{ data?: ModelInfo[] }>(isAdmin ? "/api/models" : null);
+  const teamsResource = useResource<TeamRow[] | { teams?: TeamRow[]; data?: TeamRow[] }>(isAdmin ? "/api/teams" : null);
+  const policiesResource = useResource<{ policies: PromptPolicy[] }>(isAdmin ? "/api/prompt-policies" : null);
+  const skillsResource = useResource<{ skills: PromptSkill[] }>(isAdmin ? "/api/skills" : null);
+  const searchToolsResource = useResource<{ search_tools?: SearchTool[] }>(isAdmin ? "/api/search-tools" : null);
   const [createdKey, setCreatedKey] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [editingKey, setEditingKey] = useState<ApiKeyListRow | null>(null);
@@ -34,6 +39,7 @@ export function KeysPage() {
 
   async function submitKey(event: React.FormEvent) {
     event.preventDefault();
+    setMutationError("");
     setCreating(true);
     const editingId = editingKey ? keyIdentifier(editingKey) : "";
     const payload = keyPayload(form, editingKey ? "edit" : cloningKey ? "clone" : "create");
@@ -47,6 +53,8 @@ export function KeysPage() {
         setForm(defaultKeyForm);
       }
       reload();
+    } catch (failure) {
+      setMutationError(messageFor(failure));
     } finally {
       setCreating(false);
     }
@@ -75,6 +83,7 @@ export function KeysPage() {
   }
 
   function openCreateModal() {
+    setMutationError("");
     setForm(defaultKeyForm);
     setCreatedKey("");
     setEditingKey(null);
@@ -83,6 +92,7 @@ export function KeysPage() {
   }
 
   function openEditModal(row: ApiKeyListRow) {
+    setMutationError("");
     const key = keyIdentifier(row);
     setForm(keyFormFromRow(normalizeKeyRow(row), policies, key, skills));
     setCreatedKey("");
@@ -92,11 +102,13 @@ export function KeysPage() {
   }
 
   function openCloneModal(row: ApiKeyListRow) {
+    setMutationError("");
     const key = keyIdentifier(row);
     const nextForm = keyFormFromRow(normalizeKeyRow(row), policies, key, skills);
     setForm({
       ...nextForm,
-      key_alias: nextForm.key_alias ? `${nextForm.key_alias} copy` : ""
+      key_alias: nextForm.key_alias ? `${nextForm.key_alias} copy` : "",
+      blocked: false
     });
     setCreatedKey("");
     setEditingKey(null);
@@ -115,10 +127,14 @@ export function KeysPage() {
   async function deleteKey(row: ApiKeyListRow) {
     const key = keyIdentifier(row);
     if (!key) return;
+    if (!window.confirm(`Delete key "${normalizeKeyRow(row).key_alias || normalizeKeyRow(row).key_name || key}"?`)) return;
+    setMutationError("");
     setDeletingKey(key);
     try {
       await api("/api/keys", { method: "DELETE", body: { keys: [key] } });
       reload();
+    } catch (failure) {
+      setMutationError(messageFor(failure));
     } finally {
       setDeletingKey("");
     }
@@ -128,9 +144,12 @@ export function KeysPage() {
     const key = keyIdentifier(row);
     if (!key) return;
     setTogglingKey(key);
+    setMutationError("");
     try {
       await api(`/api/keys/${encodeURIComponent(key)}`, { method: "PATCH", body: { blocked: !Boolean(normalizeKeyRow(row).blocked) } });
       reload();
+    } catch (failure) {
+      setMutationError(messageFor(failure));
     } finally {
       setTogglingKey("");
     }
@@ -142,17 +161,22 @@ export function KeysPage() {
         icon={<KeyRound size={22} />}
         title="Keys"
         tone="amber"
-        action={<div className="header-actions"><button className="secondary" onClick={reload}><RefreshCcw size={16} /> Refresh</button><button className="primary" onClick={openCreateModal}><Plus size={16} /> Create key</button></div>}
+        action={<div className="header-actions"><button className="secondary" onClick={reload}><RefreshCcw size={16} /> Refresh</button>{isAdmin && <button className="primary" onClick={openCreateModal}><Plus size={16} /> Create key</button>}</div>}
       />
+      <label className="key-search">Search keys<input type="search" placeholder="Alias or key hash" value={search}
+        onChange={(event) => { setSearch(event.target.value); setPage(1); }} /></label>
+      {mutationError && !createOpen && <div className="error" role="alert">{mutationError}</div>}
       {createOpen ? (
         <Modal title={editingKey ? "Edit key" : cloningKey ? "Clone key" : "Create key"} onClose={closeKeyModal}>
           {createdKey ? (
             <div className="modal-stack">
-              <div className="secret"><code>{createdKey}</code><button className="secondary" onClick={() => navigator.clipboard.writeText(createdKey)}><Copy size={16} /> Copy</button></div>
+              {mutationError && <div className="error" role="alert">{mutationError}</div>}
+              <div className="secret"><code>{createdKey}</code><button className="secondary" onClick={() => { void navigator.clipboard.writeText(createdKey).catch((failure) => setMutationError(messageFor(failure))); }}><Copy size={16} /> Copy</button></div>
               <div className="modal-actions"><button className="primary" onClick={closeKeyModal}>Done</button></div>
             </div>
           ) : (
             <form className="modal-form" onSubmit={submitKey}>
+            {mutationError && <div className="error wide-field" role="alert">{mutationError}</div>}
               <label>Alias<input placeholder="Production app" value={form.key_alias} onChange={(e) => setForm({ ...form, key_alias: e.target.value })} /></label>
               <label>Team
                 <select value={form.team_id} onChange={(e) => setForm({ ...form, team_id: e.target.value })} disabled={teamsResource.loading}>
@@ -160,7 +184,7 @@ export function KeysPage() {
                   {teams.map((team) => <option key={team.team_id} value={team.team_id}>{team.team_alias || team.team_id}</option>)}
                 </select>
               </label>
-              <label>Budget USD<input placeholder="Optional" value={form.max_budget} onChange={(e) => setForm({ ...form, max_budget: e.target.value })} /></label>
+              <label>Budget USD<input type="number" min="0" step="any" placeholder="Optional" value={form.max_budget} onChange={(e) => setForm({ ...form, max_budget: e.target.value })} /></label>
               <div className="expiration-field">
                 <label className="toggle-row"><input type="checkbox" checked={form.resetBudget} onChange={(e) => setForm({ ...form, resetBudget: e.target.checked })} /> <span>Reset budget</span></label>
                 {form.resetBudget ? (
@@ -203,7 +227,8 @@ export function KeysPage() {
                       />
                     </label>
                     <label>Expiration unit
-                      <select value={form.durationUnit} onChange={(e) => setForm({ ...form, durationUnit: e.target.value as DurationUnit })}>
+                      <select value={form.durationUnit} onChange={(e) => setForm({ ...form, durationUnit: e.target.value as DurationUnit | "s" })}>
+                        <option value="s">Seconds</option>
                         <option value="m">Minutes</option>
                         <option value="h">Hours</option>
                         <option value="d">Days</option>
@@ -361,34 +386,38 @@ export function KeysPage() {
           )}
         </Modal>
       ) : null}
-      {loading ? <EmptyState text="Loading keys" /> : (
+      {loadError ? <ResourceError error={loadError} retry={reload} /> : loading ? <EmptyState text="Loading keys" /> : (
         <table>
-          <thead><tr><th>Alias</th><th>Key</th><th>Owner</th><th>Team</th><th>Spend</th><th>Budget</th><th>Status</th><th></th></tr></thead>
+          <thead><tr><th>Alias</th><th>Key</th><th>Owner</th><th>Team</th><th>Spend</th><th>Budget</th><th>Status</th>{isAdmin && <th>Actions</th>}</tr></thead>
           <tbody>{keys.map((rawRow, index) => {
             const row = normalizeKeyRow(rawRow);
             const key = keyIdentifier(rawRow);
             return (
             <tr key={`${key || row.key_name || index}`}>
-              <td>{row.key_alias || "-"}</td>
-              <td><code>{mask(row.key_name || row.token)}</code></td>
-              <td>{row.user_id || "-"}</td>
-              <td>{row.team_id || "-"}</td>
-              <td>{currency(row.spend || 0)}</td>
-              <td>{row.max_budget ? currency(row.max_budget) : "-"}</td>
-              <td><StatusBadge blocked={Boolean(row.blocked)} /></td>
-              <td>
+              <td data-label="Alias">{row.key_alias || "-"}</td>
+              <td data-label="Key"><code>{mask(row.key_name || row.token)}</code></td>
+              <td data-label="Owner">{row.user_id || "-"}</td>
+              <td data-label="Team">{row.team_alias || teams.find((team) => team.team_id === row.team_id)?.team_alias || row.team_id || "-"}</td>
+              <td data-label="Spend">{currency(row.spend || 0)}</td>
+              <td data-label="Budget">{row.max_budget != null ? currency(row.max_budget) : "-"}</td>
+              <td data-label="Status"><StatusBadge blocked={Boolean(row.blocked)} /></td>
+              {isAdmin && <td data-label="Actions">
                 <div className="row-actions">
-                  <button className="icon" onClick={() => openEditModal(rawRow)} title="Edit key" disabled={!key}><Pencil size={16} /></button>
-                  <button className="icon" onClick={() => openCloneModal(rawRow)} title="Clone key" disabled={!key}><Copy size={16} /></button>
+                  <button className="icon" aria-label="Edit key" onClick={() => openEditModal(rawRow)} title="Edit key" disabled={!key}><Pencil size={16} /></button>
+                  <button className="icon" aria-label="Clone key" onClick={() => openCloneModal(rawRow)} title="Clone key" disabled={!key}><Copy size={16} /></button>
                   <button className="icon" onClick={() => toggleKeyActive(rawRow)} title={row.blocked ? "Activate key" : "Deactivate key"} aria-label={row.blocked ? "Activate key" : "Deactivate key"} disabled={!key || togglingKey === key}><Power size={16} /></button>
-                  <button className="icon danger" onClick={() => deleteKey(rawRow)} title="Delete key" disabled={!key || deletingKey === key}><Trash2 size={16} /></button>
+                  <button className="icon danger" aria-label="Delete key" onClick={() => deleteKey(rawRow)} title="Delete key" disabled={!key || deletingKey === key}><Trash2 size={16} /></button>
                 </div>
-              </td>
+              </td>}
             </tr>
             );
           })}</tbody>
         </table>
       )}
+      {!loading && !loadError && <div className="pagination">
+        {data?.total_count != null && <span className="muted">{data.total_count.toLocaleString()} keys</span>}
+        <Pagination page={page} pages={totalPages} onPage={setPage} />
+      </div>}
     </section>
   );
 }

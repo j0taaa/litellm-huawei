@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, Pencil, Plus, RefreshCcw, Search, Trash2, XCircle } from "lucide-react";
 import type { AvailableSearchProvider, SearchTool } from "../../shared/types";
-import { api, useResource } from "../api";
-import { EmptyState, Header, Modal } from "../components";
+import { api, messageFor, useResource } from "../api";
+import { EmptyState, Header, ResourceError, Modal } from "../components";
 
 type SearchToolForm = {
   search_tool_name: string;
@@ -33,7 +33,9 @@ const defaultForm: SearchToolForm = {
 };
 
 export function SearchToolsPage() {
-  const { data, loading, reload } = useResource<{ search_tools?: SearchTool[] }>("/api/search-tools");
+  const [mutationError, setMutationError] = useState("");
+  const [deleting, setDeleting] = useState(false);
+  const { data, loading, error: loadError, reload } = useResource<{ search_tools?: SearchTool[] }>("/api/search-tools");
   const providersResource = useResource<{ providers?: AvailableSearchProvider[] }>("/api/search-tools/providers");
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTool, setEditingTool] = useState<SearchTool | null>(null);
@@ -46,6 +48,7 @@ export function SearchToolsPage() {
   const providers = providersResource.data?.providers || [];
 
   function openCreateTool() {
+    setMutationError("");
     setEditingTool(null);
     setForm(defaultForm);
     setTestResult(null);
@@ -54,6 +57,7 @@ export function SearchToolsPage() {
   }
 
   function openEditTool(tool: SearchTool) {
+    setMutationError("");
     setEditingTool(tool);
     setForm(formFromTool(tool));
     setTestResult(null);
@@ -91,8 +95,17 @@ export function SearchToolsPage() {
 
   async function deleteTool(tool: SearchTool) {
     if (!tool.search_tool_id || tool.is_from_config) return;
-    await api(`/api/search-tools/${encodeURIComponent(tool.search_tool_id)}`, { method: "DELETE" });
-    reload();
+    if (deleting || !window.confirm(`Delete search tool "${tool.search_tool_name}"?`)) return;
+    setMutationError("");
+    setDeleting(true);
+    try {
+      await api(`/api/search-tools/${encodeURIComponent(tool.search_tool_id)}`, { method: "DELETE" });
+      reload();
+    } catch (failure) {
+      setMutationError(messageFor(failure));
+    } finally {
+      setDeleting(false);
+    }
   }
 
   async function testConnection() {
@@ -124,6 +137,7 @@ export function SearchToolsPage() {
         tone="blue"
         action={<div className="header-actions"><button className="secondary" onClick={reload}><RefreshCcw size={16} /> Refresh</button><button className="primary" onClick={openCreateTool}><Plus size={16} /> Create search tool</button></div>}
       />
+      {mutationError && !modalOpen && <div className="error" role="alert">{mutationError}</div>}
       {modalOpen ? (
         <Modal title={editingTool ? "Edit search tool" : "Create search tool"} onClose={closeModal}>
           <form className="modal-form" onSubmit={saveTool}>
@@ -170,23 +184,23 @@ export function SearchToolsPage() {
           </form>
         </Modal>
       ) : null}
-      {loading ? <EmptyState text="Loading search tools" /> : searchTools.length ? (
+      {loadError ? <ResourceError error={loadError} retry={reload} /> : loading ? <EmptyState text="Loading search tools" /> : searchTools.length ? (
         <table>
           <thead><tr><th>Name</th><th>Provider</th><th>Source</th><th>Created</th><th>Updated</th><th>Description</th><th></th></tr></thead>
           <tbody>{searchTools.map((tool) => {
             const source = tool.is_from_config ? "Config" : "DB";
             return (
               <tr key={tool.search_tool_id || tool.search_tool_name}>
-                <td>{tool.search_tool_name}</td>
-                <td>{providerLabel(providers, tool.litellm_params.search_provider)}</td>
-                <td><span className={tool.is_from_config ? "status blocked" : "status active"}>{source}</span></td>
-                <td>{formatDate(tool.created_at)}</td>
-                <td>{formatDate(tool.updated_at)}</td>
-                <td>{tool.search_tool_info?.description || "-"}</td>
-                <td>
+                <td data-label="Name">{tool.search_tool_name}</td>
+                <td data-label="Provider">{providerLabel(providers, tool.litellm_params.search_provider)}</td>
+                <td data-label="Source"><span className={tool.is_from_config ? "status neutral" : "status active"}>{source}</span></td>
+                <td data-label="Created">{formatDate(tool.created_at)}</td>
+                <td data-label="Updated">{formatDate(tool.updated_at)}</td>
+                <td data-label="Description">{tool.search_tool_info?.description || "-"}</td>
+                <td data-label="Actions">
                   <div className="row-actions">
-                    <button className="icon" onClick={() => openEditTool(tool)} title="Edit search tool" disabled={tool.is_from_config || !tool.search_tool_id}><Pencil size={16} /></button>
-                    <button className="icon danger" onClick={() => deleteTool(tool)} title="Delete search tool" disabled={tool.is_from_config || !tool.search_tool_id}><Trash2 size={16} /></button>
+                    <button className="icon" aria-label="Edit search tool" onClick={() => openEditTool(tool)} title="Edit search tool" disabled={tool.is_from_config || !tool.search_tool_id}><Pencil size={16} /></button>
+                    <button className="icon danger" aria-label="Delete search tool" onClick={() => deleteTool(tool)} title="Delete search tool" disabled={deleting || tool.is_from_config || !tool.search_tool_id}><Trash2 size={16} /></button>
                   </div>
                 </td>
               </tr>

@@ -16,7 +16,8 @@ export function publicSession(session: UiSession) {
   return {
     userId: session.userId,
     userEmail: session.userEmail,
-    userRole: session.userRole
+    userRole: session.userRole,
+    requiresPasswordChange: session.requiresPasswordChange
   };
 }
 
@@ -24,26 +25,16 @@ export function normalizeModelInfoResponse(value: unknown): unknown {
   if (!value || typeof value !== "object" || !Array.isArray((value as Record<string, unknown>).data)) return value;
   return {
     ...(value as Record<string, unknown>),
-    data: ((value as Record<string, unknown>).data as Array<Record<string, unknown>>).map((model) => ({
-      ...model,
-      model_name: displayModelName(model)
-    }))
+    data: ((value as Record<string, unknown>).data as Array<Record<string, unknown>>).map((model) => {
+      const { api_key: _credential, ...params } = objectField(model, "litellm_params");
+      return {
+        ...model,
+        litellm_params: params,
+        upstream_model: stringField(params, "model"),
+        display_name: displayModelName(model)
+      };
+    })
   };
-}
-
-export function normalizeModelLists(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map((item) => normalizeModelLists(item));
-  if (!value || typeof value !== "object") return value;
-  const record = { ...(value as Record<string, unknown>) };
-  if (Array.isArray(record.models)) {
-    record.models = record.models.map((model) => typeof model === "string" ? stripOpenAIPrefix(model) : model);
-  }
-  for (const key of ("keys,data,teams").split(",")) {
-    if (Array.isArray(record[key])) {
-      record[key] = record[key].map((item) => normalizeModelLists(item));
-    }
-  }
-  return record;
 }
 
 export function objectField(value: Record<string, unknown> | null, key: string): Record<string, unknown> {
@@ -75,7 +66,7 @@ function displayModelName(model: Record<string, unknown>): string {
   const huaweiMaaS = objectField(modelInfo, "huawei_maas");
   const litellmParams = objectField(model, "litellm_params");
   return (
-    stringField(huaweiMaaS, "id") ||
+    stringField(huaweiMaaS, "name") ||
     stringField(modelInfo, "key") ||
     stripOpenAIPrefix(stringField(model, "model_name") || stringField(litellmParams, "model") || "unknown")
   );
