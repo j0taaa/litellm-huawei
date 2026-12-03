@@ -8,6 +8,7 @@ import pg, { type PoolClient } from "pg";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
+import { hasCallbackSettings, huaweiCallbackStatus } from "./capabilities.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { arrayFrom, filenamePart, normalizeModelInfoResponse, objectField, publicSession, sendCsv, stringField } from "./http-utils.js";
 import { HttpError, LiteLLMClient } from "./litellm.js";
@@ -28,6 +29,7 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
   const promptSkills = new PromptSkillStore(pool, litellm);
   const sessions = new SessionStore(pool, config.sessionSecret);
   const stats = new SqlStats(pool);
+  const callbackStatus = huaweiCallbackStatus(litellm, config.litellmMasterKey);
   const app = Fastify({
     logger: true,
     bodyLimit: config.bodyLimitBytes,
@@ -89,6 +91,11 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
 
   app.get("/health", async () => ({ status: "ok" }));
   app.get("/api/config", async () => ({ litellmUiUrl: config.litellmUiUrl }));
+
+  app.get("/api/capabilities", async (request, reply) => {
+    await requireSession(request, reply);
+    return { huaweiCallback: await callbackStatus() };
+  });
 
   app.post("/api/login", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async (request, reply) => {
     const body = z.object({
@@ -217,6 +224,7 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
   app.post("/api/keys", async (request, reply) => {
     const session = await requireAdmin(request, reply);
     const body = request.body as Record<string, unknown> || {};
+    if (hasCallbackSettings(body)) await requireHuaweiCallback();
     const policyIds = assignmentIds(body, "prompt_policy_ids") ?? [];
     const skillIds = assignmentIds(body, "prompt_skill_ids") ?? [];
     return withMetadataLock(pool, async (client, compensate) => {
@@ -252,6 +260,7 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
     const session = await requireAdmin(request, reply);
     const params = z.object({ key: z.string().min(1) }).parse(request.params);
     const body = request.body as Record<string, unknown> || {};
+    if (hasCallbackSettings(body)) await requireHuaweiCallback();
     const policyIds = assignmentIds(body, "prompt_policy_ids");
     const skillIds = assignmentIds(body, "prompt_skill_ids");
     return withMetadataLock(pool, async (client, compensate) => {
@@ -292,6 +301,7 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
   app.post("/api/teams", async (request, reply) => {
     const session = await requireAdmin(request, reply);
     const body = request.body as Record<string, unknown> || {};
+    if (hasCallbackSettings(body)) await requireHuaweiCallback();
     const policyIds = assignmentIds(body, "prompt_policy_ids");
     const skillIds = assignmentIds(body, "prompt_skill_ids");
     const payload: Record<string, unknown> = { ...body };
@@ -331,6 +341,7 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
     const session = await requireAdmin(request, reply);
     const params = z.object({ teamId: z.string() }).parse(request.params);
     const body = request.body as Record<string, unknown> || {};
+    if (hasCallbackSettings(body)) await requireHuaweiCallback();
     const policyIds = assignmentIds(body, "prompt_policy_ids");
     const skillIds = assignmentIds(body, "prompt_skill_ids");
     const payload: Record<string, unknown> = { ...body };
@@ -382,23 +393,27 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
 
   app.post("/api/prompt-policies", async (request, reply) => {
     const session = await requireAdmin(request, reply);
+    await requireHuaweiCallback();
     return promptPolicies.create(policyInputSchema.parse(request.body || {}), session.litellmKey, assignmentInputSchema.partial().parse(request.body || {}).assignments);
   });
 
   app.patch("/api/prompt-policies/:policyId", async (request, reply) => {
     const session = await requireAdmin(request, reply);
+    await requireHuaweiCallback();
     const params = z.object({ policyId: z.string().min(1) }).parse(request.params);
     return promptPolicies.update(params.policyId, policyInputSchema.parse(request.body || {}), session.litellmKey, assignmentInputSchema.partial().parse(request.body || {}).assignments);
   });
 
   app.delete("/api/prompt-policies/:policyId", async (request, reply) => {
     const session = await requireAdmin(request, reply);
+    await requireHuaweiCallback();
     const params = z.object({ policyId: z.string().min(1) }).parse(request.params);
     return promptPolicies.delete(params.policyId, session.litellmKey);
   });
 
   app.put("/api/prompt-policies/:policyId/assignments", async (request, reply) => {
     const session = await requireAdmin(request, reply);
+    await requireHuaweiCallback();
     const params = z.object({ policyId: z.string().min(1) }).parse(request.params);
     const body = assignmentInputSchema.parse(request.body || {});
     return promptPolicies.setAssignments(params.policyId, body.assignments, session.litellmKey);
@@ -411,23 +426,27 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
 
   app.post("/api/skills", async (request, reply) => {
     const session = await requireAdmin(request, reply);
+    await requireHuaweiCallback();
     return promptSkills.create(skillInputSchema.parse(request.body || {}), session.litellmKey, skillAssignmentInputSchema.partial().parse(request.body || {}).assignments);
   });
 
   app.patch("/api/skills/:skillId", async (request, reply) => {
     const session = await requireAdmin(request, reply);
+    await requireHuaweiCallback();
     const params = z.object({ skillId: z.string().min(1) }).parse(request.params);
     return promptSkills.update(params.skillId, skillInputSchema.parse(request.body || {}), session.litellmKey, skillAssignmentInputSchema.partial().parse(request.body || {}).assignments);
   });
 
   app.delete("/api/skills/:skillId", async (request, reply) => {
     const session = await requireAdmin(request, reply);
+    await requireHuaweiCallback();
     const params = z.object({ skillId: z.string().min(1) }).parse(request.params);
     return promptSkills.delete(params.skillId, session.litellmKey);
   });
 
   app.put("/api/skills/:skillId/assignments", async (request, reply) => {
     const session = await requireAdmin(request, reply);
+    await requireHuaweiCallback();
     const params = z.object({ skillId: z.string().min(1) }).parse(request.params);
     const body = skillAssignmentInputSchema.parse(request.body || {});
     return promptSkills.setAssignments(params.skillId, body.assignments, session.litellmKey);
@@ -582,6 +601,12 @@ export async function buildApp(config: ServerConfig, pool = new pg.Pool({
     return session;
   }
 
+  async function requireHuaweiCallback() {
+    if (await callbackStatus() !== "active") {
+      throw new HttpError(409, "These settings require the Huawei callback in LiteLLM.", "huawei_callback_required");
+    }
+  }
+
   async function requireAdmin(request: FastifyRequest, reply: FastifyReply) {
     const session = await requireSession(request, reply);
     if (session.userRole !== "proxy_admin") throw new HttpError(403, "Proxy administrator access is required");
@@ -675,7 +700,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const config = loadConfig();
   const app = await buildApp(config);
   try {
-    await app.listen({ host: "0.0.0.0", port: config.port });
+    await app.listen({ host: config.host ?? "0.0.0.0", port: config.port });
   } catch (error) {
     await app.close();
     throw error;

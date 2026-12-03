@@ -1,0 +1,15 @@
+services:
+  model-seed:
+    image: ghcr.io/j0taaa/litellm-huawei-tools:${IMAGE_TAG:-latest}
+    network_mode: ${LITELLM_NETWORK:?set LITELLM_NETWORK}
+    environment:
+      LITELLM_BASE_URL: ${LITELLM_BASE_URL:?set LITELLM_BASE_URL}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY}
+      HUAWEI_MAAS_API_KEY: ${HUAWEI_MAAS_API_KEY:?set HUAWEI_MAAS_API_KEY}
+      CATALOG_URL: ${CATALOG_URL:-https://catalog.hwctools.site/models}
+    command:
+      - sh
+      - -ec
+      - |
+        python -m huawei_litellm.sync --no-runtime-assets
+        exec python -m huawei_litellm.seed_models --add-missing-only --existing-inventory /model-inventory.json

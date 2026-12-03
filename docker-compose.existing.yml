@@ -1,64 +1,25 @@
+# Standalone prebuilt Better UI for an existing LiteLLM with PostgreSQL.
+# The installer supplies the network and listener in docker-compose.override.yml.
 services:
-  config-sync:
-    image: python:3.12-slim
-    working_dir: /workspace
-    environment:
-      CATALOG_URL: ${CATALOG_URL:-https://catalog.hwctools.site/models}
-    volumes:
-      - .:/workspace:ro
-      - ./generated:/workspace/generated
-    command: [python, -m, huawei_litellm.sync, --generated-owner, "1000"]
-    restart: "no"
-
-  model-seed:
-    image: python:3.12-slim
-    working_dir: /workspace
-    environment:
-      LITELLM_BASE_URL: ${LITELLM_BASE_URL:?set LITELLM_BASE_URL in .env}
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
-      HUAWEI_MAAS_API_KEY: ${HUAWEI_MAAS_API_KEY:?set HUAWEI_MAAS_API_KEY in .env}
-    volumes:
-      - .:/workspace:ro
-    command: [python, -m, huawei_litellm.seed_models]
-    networks: [litellm]
-    restart: "no"
-
   maas-ui:
-    build:
-      context: ./ui
-      args:
-        VITE_LITELLM_UI_URL: ${VITE_LITELLM_UI_URL:-}
-    ports:
-      - "${HOST_BIND:-127.0.0.1}:${UI_PORT:-3002}:3001"
+    image: ${BETTER_UI_IMAGE:-ghcr.io/j0taaa/litellm-huawei-ui:${IMAGE_TAG:-latest}}
     environment:
+      DETECTED_STORE_MODEL_IN_DB: ${DETECTED_STORE_MODEL_IN_DB:-}
+      UI_PORT: 3001
       UI_BODY_LIMIT_MB: ${UI_BODY_LIMIT_MB:-25}
-      LITELLM_BASE_URL: ${LITELLM_BASE_URL:?set LITELLM_BASE_URL in .env}
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
-      UI_DATABASE_URL: ${UI_DATABASE_URL:?set UI_DATABASE_URL in .env}
-      UI_SESSION_SECRET: ${UI_SESSION_SECRET:?set UI_SESSION_SECRET in .env}
+      LITELLM_BASE_URL: ${LITELLM_BASE_URL:?set LITELLM_BASE_URL}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY}
+      UI_DATABASE_URL: ${UI_DATABASE_URL:?set UI_DATABASE_URL}
+      UI_SESSION_SECRET: ${UI_SESSION_SECRET:?set UI_SESSION_SECRET}
       UI_SECURE_COOKIES: ${UI_SECURE_COOKIES:-false}
       UI_TRUST_PROXY: ${UI_TRUST_PROXY:-}
       UI_PUBLIC_ORIGIN: ${UI_PUBLIC_ORIGIN:-}
       LITELLM_UI_URL: ${LITELLM_UI_URL:-}
       CATALOG_URL: ${CATALOG_URL:-https://catalog.hwctools.site/models}
-      HUAWEI_GENERATED_DIR: /app/generated
-      HUAWEI_MAAS_API_KEY: ${HUAWEI_MAAS_API_KEY:?set HUAWEI_MAAS_API_KEY in .env}
-    volumes:
-      - ./generated:/app/generated
-    networks: [litellm]
+      HUAWEI_MAAS_API_KEY: ${HUAWEI_MAAS_API_KEY:-}
     healthcheck:
-      test:
-        - CMD
-        - node
-        - -e
-        - "fetch('http://127.0.0.1:3001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-      interval: 30s
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:'+(process.env.UI_PORT || 3001)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
     restart: unless-stopped
-
-networks:
-  litellm:
-    external: true
-    name: ${LITELLM_NETWORK:?set LITELLM_NETWORK in .env}

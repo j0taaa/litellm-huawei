@@ -197,3 +197,5 @@ export type StatsTimeSeriesRow = {
   completion_tokens: number;
   total_tokens: number;
 };
+
+export type HuaweiCallbackStatus = "active" | "inactive" | "unknown";

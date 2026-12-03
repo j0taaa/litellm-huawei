@@ -93,13 +93,192 @@ remove the install directory to erase local configuration and credentials.
 
 ### Manual install
 
-For a source build or an existing LiteLLM deployment, use the corresponding
-steps in the [self-hosting tutorial](https://litellm.hwctools.site/).
+For a source build, follow the [self-hosting tutorial](https://litellm.hwctools.site/).
 The Bash installer is also available directly from GitHub:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/j0taaa/litellm-huawei/main/scripts/install-release.sh | sudo bash
 ```
+
+## Add Better UI to an existing LiteLLM
+
+On amd64 Ubuntu 22.04 or 24.04, with **LiteLLM 1.112.1 or later** and an
+initialized PostgreSQL database, run the installer in existing mode.
+
+```sh
+curl -fsSL https://litellm.hwctools.site/install.sh | sudo bash -s -- --existing
+```
+
+Confirm the detected running container and network. When values are missing
+or LiteLLM runs outside Docker, enter its HTTP(S) API base URL, its master key
+and its PostgreSQL URL. The last two inputs are hidden. Use the same database
+as LiteLLM, URL-encode special characters in URL credentials, and use the
+`public` schema. The database role needs read access to the LiteLLM tables
+and permission to create and manage the five Better UI tables below. The
+installer checks the authenticated proxy version, matches existing keys and
+teams against the database when available, and reports whether DB-backed
+model storage could be confirmed. The proxy keeps its existing image, config,
+keys, teams and models through installation.
+
+Run the printed SSH tunnel from your laptop and open
+[http://localhost:3002](http://localhost:3002). Sign in with the same LiteLLM
+dashboard credentials. To select a different local port on first install,
+set `UI_PORT` in the installer environment. To use Caddy, point one DNS
+hostname at the host, allow TCP 80/443 and append
+`--domain ui.example.com --email you@example.com` on first install. When
+those ports are already used by your reverse proxy, keep the loopback
+listener and configure `UI_PUBLIC_ORIGIN=https://ui.example.com`,
+`UI_SECURE_COOKIES=true` and `UI_TRUST_PROXY` with only the proxy's immediate
+source CIDRs in `/opt/litellm-better-ui/.env`. Run
+`sudo docker compose --project-directory /opt/litellm-better-ui up -d --wait`
+to apply those settings.
+
+| Feature | Stock LiteLLM | With Huawei callback |
+| --- | --- | --- |
+| Existing dashboard login, keys, teams, native budgets and rate limits | Yes | Yes |
+| Stats and CSV from LiteLLM's saved spend logs | Yes | Yes |
+| Model inventory and playground with existing credentials | Yes | Yes |
+| Model mutations and Huawei catalog imports | Require `STORE_MODEL_IN_DB=True` | Same |
+| LiteLLM search tool management and native multimodal model calls | Yes, with appropriate tools and models configured | Same |
+| Prompt policies and skills, total token quotas, access schedules, automatic web search and image-to-text fallback | Disabled in Better UI | Yes |
+| Huawei catalog pricing by tier, cache usage and time window | Native LiteLLM prices | Yes, with the Huawei catalog loaded |
+
+To add Huawei models, append `--seed-huawei` and confirm when prompted.
+Supply a Huawei MaaS API key and enable DB-backed model storage on LiteLLM
+first. This import skips every existing model name and deployment ID,
+including previously imported Huawei deployments. For full features, use the
+[callback setup for Compose](#enable-full-features).
+
+### Automation and maintenance
+
+With one matching local container, use `--existing --non-interactive` to
+accept detected connection settings. If several match, set
+`LITELLM_CONTAINER` to the intended container name. Set `LITELLM_NETWORK`
+to select one of its Docker networks. To pin or mirror the UI image, set
+`BETTER_UI_IMAGE` on first install. Supply private files when the proxy is selected manually.
+
+```sh
+curl -fsSL https://litellm.hwctools.site/install.sh | sudo \
+  LITELLM_BASE_URL=https://litellm.example.com \
+  LITELLM_MASTER_KEY_FILE=/root/litellm-master-key \
+  UI_DATABASE_URL_FILE=/root/litellm-db-url \
+  bash -s -- --existing --non-interactive
+```
+
+Use private one-line files or pass `LITELLM_MASTER_KEY` and
+`UI_DATABASE_URL` through the environment. For a manual endpoint whose
+LiteLLM enables model storage through its environment, supply
+`LITELLM_STORE_MODEL_IN_DB=true` after confirming that setting on the proxy.
+For unattended seeding, also supply `HUAWEI_MAAS_API_KEY_FILE` and
+`--seed-huawei`. The flag confirms the import.
+
+Run the original command again to check the connection and bring Better UI
+back up. Add `--upgrade` to pull a newer image. The install uses
+`/opt/litellm-better-ui/.env` (mode `0600`) and a separate Compose project.
+Pass the same `--install-dir` on later invocations if you chose a different
+directory. Use Compose to stop and remove Better UI.
+
+```sh
+sudo docker compose --project-directory /opt/litellm-better-ui down --volumes
+```
+
+Remove the install directory to erase the saved connection credentials. The
+following optional SQL permanently removes Better UI sessions, policies,
+skills and assignments from the LiteLLM database. Run it only after stopping
+all Better UI instances using that database and backing up any settings you
+want to retain.
+
+```sql
+DROP TABLE IF EXISTS prompt_policy_assignments, prompt_skill_assignments,
+  prompt_policies, prompt_skills, maas_ui_sessions;
+```
+
+Better UI creates these five tables on startup. `maas_ui_sessions` stores
+encrypted upstream session credentials and removes expired and legacy
+plaintext sessions. The other four tables store policy and skill definitions
+and assignments. Signing in can create a LiteLLM-managed session token.
+Admin actions write to LiteLLM through its management API. These include
+model imports and writing effective Huawei settings to key/team metadata.
+Deleting Better UI tables does not remove imported models or that metadata.
+Remove assignments and settings through Better UI before uninstalling when
+the proxy callback should stop enforcing them. With the optional callback
+active, the proxy may also create `huawei_token_budget_windows`,
+`huawei_token_budget_reservations` and `image_support_settings`. If you also
+remove the callback from every proxy worker, you can drop those three tables
+after backing up any state you want to retain.
+
+### Enable full features
+
+For an existing Compose proxy on 1.112.1, the following change replaces only
+its image and adds the Huawei callback assets. Schedule the proxy restart.
+Keep its existing `LITELLM_MASTER_KEY` and `LITELLM_SALT_KEY` exactly as they
+are, including an unset salt key. Keep your existing config, model list,
+database connection and callbacks. For another LiteLLM version, use a Huawei
+image based on the same LiteLLM version before switching.
+
+From the existing LiteLLM Compose project directory, generate the assets
+into a Docker volume.
+
+```sh
+docker volume create huawei-better-ui-callback
+docker run --rm -v huawei-better-ui-callback:/workspace/generated \
+  ghcr.io/j0taaa/litellm-huawei-tools:latest \
+  python -m huawei_litellm.sync
+```
+
+Back up the actual YAML file mounted into your proxy, preserving its private
+permissions. Append `custom_callbacks.proxy_handler_instance` to the
+existing `litellm_settings.callbacks` list in that YAML. If it was a single
+string, convert it to a list and keep the existing entry.
+
+```yaml
+litellm_settings:
+  callbacks:
+    - custom_callbacks.proxy_handler_instance
+```
+
+Save the following as `compose.huawei-callback.yaml`. Replace `litellm`
+with the actual Compose service name. If you already set `PYTHONPATH`, append
+its existing entries. Keep the existing config mount and command.
+
+```yaml
+services:
+  litellm:
+    image: ghcr.io/j0taaa/litellm-huawei-litellm:latest
+    environment:
+      PYTHONPATH: /app/huawei-better-ui
+      HUAWEI_MAAS_CATALOG_PATH: /app/huawei-better-ui/huawei_catalog.json
+    volumes:
+      - huawei-better-ui-callback:/app/huawei-better-ui:ro
+volumes:
+  huawei-better-ui-callback:
+    external: true
+```
+
+Review the override and the change to the callback list locally. Include all
+the existing Compose files in the commands below, in their usual order,
+followed by the new file. The dry run previews container operations without
+printing the rendered config and its secrets. Apply only after reviewing it.
+
+```sh
+docker compose --dry-run -f compose.yaml -f compose.huawei-callback.yaml up -d --no-deps litellm
+docker compose -f compose.yaml -f compose.huawei-callback.yaml up -d --no-deps litellm
+```
+
+Reload Better UI after the proxy is healthy. Allow up to 15 seconds for its
+capability check to refresh. To reverse the proxy change, restore the previous
+YAML and recreate only LiteLLM with the original Compose files.
+
+### Manual fallback
+
+Deploy `ghcr.io/j0taaa/litellm-huawei-ui:latest` on port `3001` with
+`LITELLM_BASE_URL`, `LITELLM_MASTER_KEY`, `UI_DATABASE_URL` and a strong,
+stable `UI_SESSION_SECRET` (for example `openssl rand -hex 32`). Both upstream
+addresses must be reachable from the UI container or Pod. Use runtime Secrets
+for credentials. Configure the HTTPS and proxy settings above when routing
+through an ingress. For Docker Compose, use
+`docker-compose.existing.yml` with your own network attachment and a
+loopback port mapping such as `127.0.0.1:3002:3001`.
 
 ## Published Images
 
@@ -113,7 +292,7 @@ The no-clone runtime files are:
 
 - `docker-compose.release.yml`
 - `.env.release.example`
-- `scripts/install-release.sh`
+- `scripts/install-release.sh` and the existing-instance helpers it downloads
 
 Clone this repository only if you want to develop the project or build images locally.
 

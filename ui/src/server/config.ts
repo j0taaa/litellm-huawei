@@ -1,5 +1,6 @@
 export type ServerConfig = {
   port: number;
+  host?: string;
   bodyLimitBytes: number;
   litellmBaseUrl: string;
   litellmMasterKey: string;
@@ -23,6 +24,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
 
   return {
     port: Number(env.UI_PORT || env.PORT || 3001),
+    host: env.UI_HOST,
     bodyLimitBytes: megabytesToBytes(env.UI_BODY_LIMIT_MB, 25),
     litellmBaseUrl: (env.LITELLM_BASE_URL || "http://litellm:4000").replace(/\/$/, ""),
     litellmMasterKey: env.LITELLM_MASTER_KEY,

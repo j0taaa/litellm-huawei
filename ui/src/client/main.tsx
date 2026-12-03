@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BarChart3, BrainCircuit, ExternalLink, KeyRound, Layers3, LogOut, Menu, MessageSquare, Regex, Search, Users } from "lucide-react";
-import type { SessionUser } from "../shared/types";
+import type { HuaweiCallbackStatus, SessionUser } from "../shared/types";
+import { HuaweiCallbackNotice } from "./huawei-callback-notice";
 import { api, messageFor, useResource } from "./api";
 import { KeysPage } from "./pages/keys-page";
 import { KeyStatsPage, StatsPage, TeamStatsPage } from "./pages/stats-pages";
@@ -31,6 +32,10 @@ function App() {
   const { route, navigate } = useRoute();
   const [sessionMessage, setSessionMessage] = useState("");
   const config = useResource<{ litellmUiUrl: string }>("/api/config");
+  const capabilities = useResource<{ huaweiCallback: HuaweiCallbackStatus }>(
+    session && !session.requiresPasswordChange ? "/api/capabilities" : null
+  );
+  const callbackStatus = capabilities.data?.huaweiCallback ?? "unknown";
   function endSession() {
     setSession(null);
     navigate("/stats");
@@ -70,7 +75,8 @@ function App() {
   const activeRoute = activeNavRoute(route);
   return (
     <AppLayout session={session} route={activeRoute} onNavigate={navigate} onLogout={endSession} adminUiUrl={config.data?.litellmUiUrl}>
-      {isAdmin || allowedForUser(activeRoute) ? renderRoute(route, navigate, session) : <p role="alert">You do not have access to this page.</p>}
+      {!capabilities.loading && callbackStatus !== "active" ? <HuaweiCallbackNotice status={callbackStatus} /> : null}
+      {isAdmin || allowedForUser(activeRoute) ? renderRoute(route, navigate, session, callbackStatus) : <p role="alert">You do not have access to this page.</p>}
     </AppLayout>
   );
 }
@@ -154,14 +160,17 @@ function AppLayout({ session, route, onNavigate, onLogout, adminUiUrl, children 
   adminUiUrl?: string; children: React.ReactNode;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [error, setError] = useState("");
   const isAdmin = session.userRole === "proxy_admin";
   async function logout() {
+    setLoggingOut(true);
     try {
       await api("/api/logout", { method: "POST" });
       onLogout();
     } catch (failure) {
       setError(messageFor(failure));
+      setLoggingOut(false);
     }
   }
 
@@ -187,12 +196,12 @@ function AppLayout({ session, route, onNavigate, onLogout, adminUiUrl, children 
           <div className="account">
             <strong>{session.userEmail || session.userId}</strong>
             <span>{session.userRole}</span>
-            <button className="ghost" onClick={logout}><LogOut size={16} /> Logout</button>
+            <button className="ghost" onClick={logout} disabled={loggingOut}><LogOut size={16} /> Logout</button>
             {error && <div className="error" role="alert">{error}</div>}
           </div>
         </div>
       </aside>
-      <main className="content">{children}</main>
+      <main className="content">{loggingOut ? <p role="status">Signing out</p> : children}</main>
     </div>
   );
 }
@@ -218,18 +227,18 @@ function NavLink({ active, icon, label, path, onNavigate }: { active: boolean; i
   );
 }
 
-function renderRoute(route: RoutePath, navigate: (path: RoutePath) => void, session: SessionUser): React.ReactNode {
+function renderRoute(route: RoutePath, navigate: (path: RoutePath) => void, session: SessionUser, callbackStatus: HuaweiCallbackStatus): React.ReactNode {
   if (route.startsWith("/stats/keys/")) {
     return <KeyStatsPage keyId={decodeURIComponent(route.slice("/stats/keys/".length))} onBack={() => navigate("/stats")} />;
   }
   if (route.startsWith("/stats/teams/")) {
     return <TeamStatsPage teamId={decodeURIComponent(route.slice("/stats/teams/".length))} onBack={() => navigate("/stats")} />;
   }
-  if (route === "/keys") return <KeysPage isAdmin={session.userRole === "proxy_admin"} />;
-  if (route === "/teams") return <TeamsPage />;
+  if (route === "/keys") return <KeysPage isAdmin={session.userRole === "proxy_admin"} huaweiCallback={callbackStatus === "active"} />;
+  if (route === "/teams") return <TeamsPage huaweiCallback={callbackStatus === "active"} />;
   if (route === "/models") return <ModelsPage />;
-  if (route === "/policies") return <PoliciesPage />;
-  if (route === "/skills") return <SkillsPage />;
+  if (route === "/policies") return callbackStatus === "active" ? <PoliciesPage /> : <h1>Prompt policies</h1>;
+  if (route === "/skills") return callbackStatus === "active" ? <SkillsPage /> : <h1>Skills</h1>;
   if (route === "/search-tools") return <SearchToolsPage />;
   if (route === "/test") return <TestPage key={session.userId} accountId={session.userId} isAdmin={session.userRole === "proxy_admin"} />;
   return <StatsPage onNavigate={navigate} />;

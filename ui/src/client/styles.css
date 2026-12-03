@@ -789,3 +789,15 @@ td, .detail-heading code, .bar-row span, .chart-legend { overflow-wrap: anywhere
   .stats-controls label, .detail-heading { min-width: 0; }
   .pagination { flex-wrap: wrap; }
 }
+
+.callback-notice {
+  background: #fffbeb;
+  border: 1px solid #f2d58a;
+  border-radius: 6px;
+  color: #643e13;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+}
+.callback-notice a { text-decoration: underline; }
+.callback-controls { min-width: 0; border: 0; padding: 0; margin: 0; }
+.callback-controls > * + * { margin-top: 12px; }

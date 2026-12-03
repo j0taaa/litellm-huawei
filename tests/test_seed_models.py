@@ -81,3 +81,32 @@ def test_seed_validates_every_new_credential_before_writing(monkeypatch, tmp_pat
 
     with pytest.raises(RuntimeError, match="HUAWEI_MAAS_API_KEY is required"):
         seed_models.seed_models("http://example.test", "mock-key", seed)
+
+
+def test_add_missing_only_preserves_all_aliases_and_deployment_ids(monkeypatch, tmp_path):
+    import json
+
+    from huawei_litellm import seed_models
+
+    seed = tmp_path / "seed.json"
+    seed.write_text(json.dumps([
+        {"model_name": name, "litellm_params": {"model": name}, "model_info": {}}
+        for name in ("existing-alias", "existing-id", "stored-only", "new-model")
+    ]))
+    calls = []
+
+    def request(_base, path, _key, method="GET", payload=None):
+        if method == "GET":
+            return {"data": [
+                {"model_name": "existing-alias", "model_info": {"id": "user-model"}},
+                {"model_name": "different", "model_info": {"id": "huawei-maas-existing-id", "huawei_catalog_managed": True}},
+                {"model_name": "retired", "model_info": {"id": "huawei-maas-retired", "huawei_catalog_managed": True}},
+            ]}
+        calls.append((method, path, payload["model_name"]))
+        return {}
+
+    monkeypatch.setattr(seed_models, "request_json", request)
+    stored = tmp_path / "model-inventory.json"
+    stored.write_text(json.dumps([{"model_id": "not-loaded", "model_name": "stored-only"}]))
+    seed_models.seed_models("http://example.test", "mock-key", seed, add_missing_only=True, existing_inventory=stored)
+    assert calls == [("POST", "/model/new", "new-model")]

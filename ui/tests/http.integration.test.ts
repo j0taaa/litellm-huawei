@@ -29,6 +29,9 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
   const liteLLM = new LiteLLMClient("http://isolated.invalid");
   let intercept: ((url: string, init?: RequestInit) => Promise<unknown>) | undefined;
   const request = vi.spyOn(liteLLM, "request").mockImplementation(async function (path, _bearer, init) {
+    if (path === "/get/config/callbacks") return {
+      callbacks: [{ name: "custom_callbacks.proxy_handler_instance", type: "success_and_failure" }]
+    };
     const handled = await intercept?.(path, init);
     if (handled !== undefined) return handled as never;
     if (path === "/session/logout") return { ok: true };

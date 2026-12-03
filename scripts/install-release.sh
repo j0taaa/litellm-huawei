@@ -2,23 +2,31 @@
 set -euo pipefail
 umask 077
 
-install_dir=/opt/litellm-huawei
+install_dir=
+caller_dir=$PWD
 base_url=${BASE_URL:-https://raw.githubusercontent.com/j0taaa/litellm-huawei/main}
 domain=
 email=
 upgrade=false
+existing=false
+seed_huawei=false
 test_model=false
 non_interactive=false
 download_dir=
 
 usage() {
   cat <<'HELP'
-Usage: install-release.sh [--upgrade] [--test-model] [--non-interactive]
+Usage: install-release.sh [--existing] [--upgrade] [--test-model] [--non-interactive]
                           [--domain DOMAIN --email EMAIL] [--install-dir PATH]
 
 Set HUAWEI_MAAS_API_KEY_FILE and ADMIN_PASSWORD_FILE to paths to private
 files for automation, or supply HUAWEI_MAAS_API_KEY and ADMIN_PASSWORD
 in the environment. Existing installations use their saved credentials.
+
+--existing installs Better UI for LiteLLM 1.112.1+ with Postgres.
+Supply LITELLM_BASE_URL, LITELLM_MASTER_KEY_FILE and UI_DATABASE_URL_FILE
+to select a proxy manually. LITELLM_NETWORK selects its Docker network.
+Add --seed-huawei to optionally add missing MaaS models with a MaaS key.
 HELP
 }
 
@@ -29,6 +37,8 @@ die() {
 
 while (( $# )); do
   case "$1" in
+    --existing) existing=true; shift ;;
+    --seed-huawei) seed_huawei=true; shift ;;
     --upgrade) upgrade=true; shift ;;
     --test-model) test_model=true; shift ;;
     --non-interactive) non_interactive=true; shift ;;
@@ -45,6 +55,14 @@ while (( $# )); do
     *) die "Unknown argument $1. See --help." ;;
   esac
 done
+
+if $existing; then
+  install_dir=${install_dir:-/opt/litellm-better-ui}
+  $test_model && die '--test-model is for fresh proxy installs. Use the Better UI playground.'
+else
+  install_dir=${install_dir:-/opt/litellm-huawei}
+  $seed_huawei && die '--seed-huawei requires --existing.'
+fi
 
 [[ $EUID == 0 ]] || die 'Run the installer with sudo or as root.'
 # shellcheck source=/dev/null
@@ -96,6 +114,13 @@ exec 9>.install.lock
 flock -n 9 || die 'Another installer is running in this directory.'
 
 if [[ -f .env ]]; then
+  if $existing; then
+    grep -qx 'INSTALL_MODE=existing' .env || die 'Choose a directory dedicated to the Better UI-only installation.'
+  else
+    if grep -qx 'INSTALL_MODE=existing' .env; then
+      die 'This directory has a Better UI-only installation. Add --existing.'
+    fi
+  fi
   chmod 0600 .env
   [[ ! $domain ]] || die 'This installation already exists. Re-run without --domain and --email to retain its settings.'
 elif $upgrade; then
@@ -177,6 +202,15 @@ env_quote() {
 random_secret() {
   od -An -N32 -tx1 /dev/urandom | tr -d ' \n'
 }
+
+if $existing; then
+  download_dir=$(mktemp -d .install.XXXXXXXX)
+  curl -fsSL --retry 3 -o "$download_dir/install-existing.sh" "$base_url/scripts/install-existing.sh"
+  # shellcheck source=scripts/install-existing.sh
+  . "$download_dir/install-existing.sh"
+  install_existing "$caller_dir"
+  exit
+fi
 
 if [[ ! -f .env ]]; then
   maas_key=$(read_secret 'Huawei MaaS API key' "${HUAWEI_MAAS_API_KEY:-}" "$maas_key_file")

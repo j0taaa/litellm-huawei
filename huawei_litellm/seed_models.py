@@ -92,7 +92,10 @@ CATALOG_MODEL_INFO = CATALOG_PRICES | {
 }
 
 
-def seed_models(base_url: str, master_key: str, seed_path: Path) -> None:
+def seed_models(
+    base_url: str, master_key: str, seed_path: Path, *, add_missing_only: bool = False,
+    existing_inventory: Path | None = None,
+) -> None:
     models = json.loads(seed_path.read_text(encoding="utf-8"))
     if not isinstance(models, list) or not models:
         raise ValueError("model seed must contain at least one model")
@@ -109,6 +112,23 @@ def seed_models(base_url: str, master_key: str, seed_path: Path) -> None:
         desired[model_id] = model
 
     info = request_json(base_url, "/model/info", master_key)
+    if add_missing_only:
+        existing_names = {item.get("model_name") for item in info["data"]}
+        existing_ids = {(item.get("model_info") or {}).get("id") for item in info["data"]}
+        if existing_inventory is not None:
+            for row in json.loads(existing_inventory.read_text(encoding="utf-8")):
+                existing_ids.add(row["model_id"])
+                existing_names.update((row["model_name"], row.get("team_public_model_name")))
+        for model_id, model in desired.items():
+            name = model["model_name"]
+            if name in existing_names or model_id in existing_ids:
+                print(f"kept existing LiteLLM model {name}", flush=True)
+                continue
+            payload = resolve_env_refs_for_litellm(model)
+            request_json(base_url, "/model/new", master_key, method="POST", payload=payload)
+            print(f"seeded Huawei MaaS model {name}", flush=True)
+        return
+
     existing = {
         item["model_info"]["id"]: item
         for item in info.get("data", [])
@@ -147,10 +167,15 @@ def main() -> None:
     parser.add_argument("--master-key", default=os.environ.get("LITELLM_MASTER_KEY", "sk-huawei-maas-local"))
     parser.add_argument("--seed-path", default=os.environ.get("MODEL_SEED_PATH", "/workspace/generated/model_seed.json"))
     parser.add_argument("--ready-timeout", type=int, default=120)
+    parser.add_argument("--add-missing-only", action="store_true", help="Keep all existing deployments and aliases")
+    parser.add_argument("--existing-inventory", type=Path, help="PostgreSQL deployment inventory from preflight")
     args = parser.parse_args()
 
     wait_for_ready(args.base_url, args.ready_timeout)
-    seed_models(args.base_url, args.master_key, Path(args.seed_path))
+    seed_models(
+        args.base_url, args.master_key, Path(args.seed_path),
+        add_missing_only=args.add_missing_only, existing_inventory=args.existing_inventory,
+    )
 
 
 if __name__ == "__main__":

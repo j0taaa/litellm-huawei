@@ -177,6 +177,7 @@ export function ModelsPage() {
               </label>
               {form.tiered_pricing ? (
                 <div className="pricing-ranges">
+                  <p className="field-note">LiteLLM uses the first range as the base rate. Additional ranges are for display. The Huawei callback uses its own catalog rates for billing.</p>
                   {form.pricing_ranges.map((range, index) => (
                     <div className="pricing-range" key={index}>
                       <label>From tokens<input aria-label={`Range ${index + 1} from tokens`} type="number" min="0" step="1" value={range.start} onChange={(e) => updatePricingRange(index, { start: e.target.value })} required /></label>

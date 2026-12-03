@@ -9,7 +9,7 @@ import type { DurationUnit, TeamFormState } from "../types";
 import { currency, toggleValue } from "../utils";
 import { WebSearchControls } from "../web-search-controls";
 
-export function TeamsPage() {
+export function TeamsPage({ huaweiCallback }: { huaweiCallback: boolean }) {
   const [mutationError, setMutationError] = useState("");
   const [deleting, setDeleting] = useState(false);
   const { data, loading, error: loadError, reload } = useResource<TeamRow[] | { teams?: TeamRow[]; data?: TeamRow[] }>("/api/teams");
@@ -27,14 +27,14 @@ export function TeamsPage() {
   const [saving, setSaving] = useState(false);
   const [togglingTeam, setTogglingTeam] = useState("");
   const [form, setForm] = useState<TeamFormState>(defaultTeamForm);
-  const scheduleInvalid = form.accessSchedule && form.accessDays.length === 0;
+  const scheduleInvalid = huaweiCallback && form.accessSchedule && form.accessDays.length === 0;
 
   async function submitTeam(event: React.FormEvent) {
     event.preventDefault();
     setMutationError("");
     setSaving(true);
     try {
-      const payload = teamPayload(form, Boolean(editingTeam));
+      const payload = teamPayload(form, Boolean(editingTeam), huaweiCallback);
       if (editingTeam) {
         await api(`/api/teams/${encodeURIComponent(editingTeam.team_id)}`, { method: "PATCH", body: payload });
       } else {
@@ -149,7 +149,7 @@ export function TeamsPage() {
                 <label>Max parallel<input type="number" min="1" step="1" placeholder="Optional" value={form.max_parallel_requests} onChange={(e) => setForm({ ...form, max_parallel_requests: e.target.value })} /></label>
               </div>
             </fieldset>
-            <fieldset className="config-section">
+            <fieldset className="config-section" disabled={!huaweiCallback}>
               <span className="field-label">Token quota</span>
               <label className="toggle-row"><input type="checkbox" checked={form.tokenBudget} onChange={(e) => setForm({ ...form, tokenBudget: e.target.checked })} /> <span>Set token quota</span></label>
               {form.tokenBudget ? (
@@ -173,7 +173,7 @@ export function TeamsPage() {
                 </>
               ) : <p className="field-note compact">No total token quota is enforced.</p>}
             </fieldset>
-            <fieldset className="config-section">
+            <fieldset className="config-section" disabled={!huaweiCallback}>
               <span className="field-label section-title"><CalendarClock size={16} /> Access schedule</span>
               <label className="toggle-row"><input type="checkbox" checked={form.accessSchedule} onChange={(e) => setForm({ ...form, accessSchedule: e.target.checked })} /> <span>Restrict access by schedule</span></label>
               {form.accessSchedule ? (
@@ -202,12 +202,14 @@ export function TeamsPage() {
                 </>
               ) : <p className="field-note compact">This team can be used at any time.</p>}
             </fieldset>
-            <WebSearchControls
-              value={form.webSearch}
-              onChange={(webSearch) => setForm({ ...form, webSearch })}
-              searchTools={searchTools}
-            />
-            <ImageAnalysisControls value={form} onChange={setForm} models={models.data?.data || []} />
+            <fieldset className="callback-controls" disabled={!huaweiCallback}>
+              <WebSearchControls
+                value={form.webSearch}
+                onChange={(webSearch) => setForm({ ...form, webSearch })}
+                searchTools={searchTools}
+              />
+              <ImageAnalysisControls value={form} onChange={setForm} models={models.data?.data || []} />
+            </fieldset>
             <fieldset className="model-access">
               <div className="model-access-header">
                 <span className="field-label">Model access</span>
@@ -218,7 +220,7 @@ export function TeamsPage() {
                 {modelNames.map((name) => <label className="model-check" key={name}><input type="checkbox" checked={form.models.includes(name)} onChange={() => toggleTeamModel(name)} /><span>{name}</span></label>)}
               </div>
             </fieldset>
-            <fieldset className="model-access">
+            <fieldset className="model-access" disabled={!huaweiCallback}>
               <div className="model-access-header">
                 <span className="field-label">Prompt policies</span>
                 <div className="model-actions"><button type="button" className="text-action" onClick={() => setForm({ ...form, policyIds: policies.map((policy) => policy.id) })}>Select all</button><button type="button" className="text-action" onClick={() => setForm({ ...form, policyIds: [] })}>Clear</button></div>
@@ -228,7 +230,7 @@ export function TeamsPage() {
                 {policies.map((policy) => <label className="model-check" key={policy.id}><input type="checkbox" checked={form.policyIds.includes(policy.id)} onChange={() => toggleTeamPolicy(policy.id)} /><span>{policy.name}</span></label>)}
               </div>
             </fieldset>
-            <fieldset className="model-access">
+            <fieldset className="model-access" disabled={!huaweiCallback}>
               <div className="model-access-header">
                 <span className="field-label">Skills</span>
                 <div className="model-actions"><button type="button" className="text-action" onClick={() => setForm({ ...form, skillIds: skills.map((skill) => skill.id) })}>Select all</button><button type="button" className="text-action" onClick={() => setForm({ ...form, skillIds: [] })}>Clear</button></div>

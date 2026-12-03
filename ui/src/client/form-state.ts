@@ -225,7 +225,7 @@ export function sharedLimitMetadata(form: KeyFormState | TeamFormState): Record<
   });
 }
 
-export function keyPayload(form: KeyFormState, mode: "create" | "edit" | "clone"): Record<string, unknown> {
+export function keyPayload(form: KeyFormState, mode: "create" | "edit" | "clone", huaweiCallback = true): Record<string, unknown> {
   const editing = mode === "edit";
   const metadata = sharedLimitMetadata(form);
   return clean({
@@ -237,15 +237,17 @@ export function keyPayload(form: KeyFormState, mode: "create" | "edit" | "clone"
     rpm_limit: form.max_tps ? Math.ceil(Number(form.max_tps) * 60) : (editing ? null : undefined),
     tpm_limit: form.max_tpm ? Number(form.max_tpm) : (editing ? null : undefined),
     max_parallel_requests: form.max_parallel_requests ? Number(form.max_parallel_requests) : (editing ? null : undefined),
-    metadata: editing ? { huawei_token_budget: null, huawei_time_access: null, huawei_web_search: null, huawei_image_support: null, ...metadata } : metadata,
+    metadata: huaweiCallback ? (editing ? {
+      huawei_token_budget: null, huawei_time_access: null, huawei_web_search: null, huawei_image_support: null, ...metadata
+    } : metadata) : undefined,
     blocked: editing ? form.blocked : undefined,
     models: form.models,
-    prompt_policy_ids: form.policyIds,
-    prompt_skill_ids: form.skillIds
+    prompt_policy_ids: huaweiCallback ? form.policyIds : undefined,
+    prompt_skill_ids: huaweiCallback ? form.skillIds : undefined
   });
 }
 
-export function teamPayload(form: TeamFormState, editing: boolean): Record<string, unknown> {
+export function teamPayload(form: TeamFormState, editing: boolean, huaweiCallback = true): Record<string, unknown> {
   const metadata = sharedLimitMetadata(form);
   return clean({
     team_alias: form.team_alias || (editing ? null : undefined),
@@ -254,11 +256,13 @@ export function teamPayload(form: TeamFormState, editing: boolean): Record<strin
     rpm_limit: form.max_tps ? Math.ceil(Number(form.max_tps) * 60) : (editing ? null : undefined),
     tpm_limit: form.max_tpm ? Number(form.max_tpm) : (editing ? null : undefined),
     max_parallel_requests: form.max_parallel_requests ? Number(form.max_parallel_requests) : (editing ? null : undefined),
-    metadata: editing ? { huawei_token_budget: null, huawei_time_access: null, huawei_web_search: null, huawei_image_support: null, ...metadata } : metadata,
+    metadata: huaweiCallback ? (editing ? {
+      huawei_token_budget: null, huawei_time_access: null, huawei_web_search: null, huawei_image_support: null, ...metadata
+    } : metadata) : undefined,
     blocked: editing ? form.blocked : undefined,
     models: form.models,
-    prompt_policy_ids: form.policyIds,
-    prompt_skill_ids: form.skillIds
+    prompt_policy_ids: huaweiCallback ? form.policyIds : undefined,
+    prompt_skill_ids: huaweiCallback ? form.skillIds : undefined
   });
 }
 

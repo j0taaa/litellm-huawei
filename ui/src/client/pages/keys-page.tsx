@@ -9,7 +9,7 @@ import type { DurationUnit, KeyFormState } from "../types";
 import { currency, mask, toggleValue } from "../utils";
 import { WebSearchControls } from "../web-search-controls";
 
-export function KeysPage({ isAdmin }: { isAdmin: boolean }) {
+export function KeysPage({ isAdmin, huaweiCallback }: { isAdmin: boolean; huaweiCallback: boolean }) {
   const [mutationError, setMutationError] = useState("");
 
   const [page, setPage] = useState(1);
@@ -35,14 +35,14 @@ export function KeysPage({ isAdmin }: { isAdmin: boolean }) {
   const policies = policiesResource.data?.policies || [];
   const skills = skillsResource.data?.skills || [];
   const searchTools = searchToolsResource.data?.search_tools || [];
-  const scheduleInvalid = form.accessSchedule && form.accessDays.length === 0;
+  const scheduleInvalid = huaweiCallback && form.accessSchedule && form.accessDays.length === 0;
 
   async function submitKey(event: React.FormEvent) {
     event.preventDefault();
     setMutationError("");
     setCreating(true);
     const editingId = editingKey ? keyIdentifier(editingKey) : "";
-    const payload = keyPayload(form, editingKey ? "edit" : cloningKey ? "clone" : "create");
+    const payload = keyPayload(form, editingKey ? "edit" : cloningKey ? "clone" : "create", huaweiCallback);
     try {
       if (editingId) {
         await api(`/api/keys/${encodeURIComponent(editingId)}`, { method: "PATCH", body: payload });
@@ -247,7 +247,7 @@ export function KeysPage({ isAdmin }: { isAdmin: boolean }) {
                   <label>Max parallel<input type="number" min="1" step="1" placeholder="Optional" value={form.max_parallel_requests} onChange={(e) => setForm({ ...form, max_parallel_requests: e.target.value })} /></label>
                 </div>
               </fieldset>
-              <fieldset className="config-section">
+              <fieldset className="config-section" disabled={!huaweiCallback}>
                 <span className="field-label">Token quota</span>
                 <label className="toggle-row"><input type="checkbox" checked={form.tokenBudget} onChange={(e) => setForm({ ...form, tokenBudget: e.target.checked })} /> <span>Set token quota</span></label>
                 {form.tokenBudget ? (
@@ -283,7 +283,7 @@ export function KeysPage({ isAdmin }: { isAdmin: boolean }) {
                   <p className="field-note compact">No total token quota is enforced.</p>
                 )}
               </fieldset>
-              <fieldset className="config-section">
+              <fieldset className="config-section" disabled={!huaweiCallback}>
                 <span className="field-label section-title"><CalendarClock size={16} /> Access schedule</span>
                 <label className="toggle-row"><input type="checkbox" checked={form.accessSchedule} onChange={(e) => setForm({ ...form, accessSchedule: e.target.checked })} /> <span>Restrict access by schedule</span></label>
                 {form.accessSchedule ? (
@@ -321,12 +321,14 @@ export function KeysPage({ isAdmin }: { isAdmin: boolean }) {
                   <p className="field-note compact">This key can be used at any time.</p>
                 )}
               </fieldset>
-              <WebSearchControls
-                value={form.webSearch}
-                onChange={(webSearch) => setForm({ ...form, webSearch })}
-                searchTools={searchTools}
-              />
-              <ImageAnalysisControls value={form} onChange={setForm} models={models.data?.data || []} />
+              <fieldset className="callback-controls" disabled={!huaweiCallback}>
+                <WebSearchControls
+                  value={form.webSearch}
+                  onChange={(webSearch) => setForm({ ...form, webSearch })}
+                  searchTools={searchTools}
+                />
+                <ImageAnalysisControls value={form} onChange={setForm} models={models.data?.data || []} />
+              </fieldset>
               <fieldset className="model-access">
                 <div className="model-access-header">
                   <span className="field-label">Model access</span>
@@ -345,7 +347,7 @@ export function KeysPage({ isAdmin }: { isAdmin: boolean }) {
                   ))}
                 </div>
               </fieldset>
-              <fieldset className="model-access">
+              <fieldset className="model-access" disabled={!huaweiCallback}>
                 <div className="model-access-header">
                   <span className="field-label">Prompt policies</span>
                   <div className="model-actions">
@@ -363,7 +365,7 @@ export function KeysPage({ isAdmin }: { isAdmin: boolean }) {
                   ))}
                 </div>
               </fieldset>
-              <fieldset className="model-access">
+              <fieldset className="model-access" disabled={!huaweiCallback}>
                 <div className="model-access-header">
                   <span className="field-label">Skills</span>
                   <div className="model-actions">
