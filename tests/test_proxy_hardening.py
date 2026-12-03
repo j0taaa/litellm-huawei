@@ -153,11 +153,23 @@ def test_postgres_metadata_vision_concurrency_and_settlement(monkeypatch):
             async with pool.acquire() as conn:
                 assert await conn.fetchval("SHOW statement_timeout") == "10s"
                 await conn.execute('CREATE TABLE IF NOT EXISTS "LiteLLM_TeamTable" (team_id text PRIMARY KEY, metadata jsonb)')
-                await conn.execute('CREATE TABLE IF NOT EXISTS "LiteLLM_ProxyModelTable" (model_name text PRIMARY KEY, model_info json)')
-                await conn.execute('INSERT INTO "LiteLLM_TeamTable" VALUES ($1, $2) ON CONFLICT DO NOTHING', "team-a", {"fixture": True})
-                await conn.execute('INSERT INTO "LiteLLM_ProxyModelTable" VALUES ($1, $2) ON CONFLICT DO NOTHING', "vision", {"supports_vision": True})
-            assert await logger._team_metadata("team-a") == {"fixture": True}
-            assert await logger._model_supports_vision("vision")
+                await conn.execute('''
+                    CREATE TABLE IF NOT EXISTS "LiteLLM_ProxyModelTable" (
+                        model_id text PRIMARY KEY, model_name text, model_info jsonb,
+                        litellm_params jsonb, created_by text, updated_by text
+                    )
+                ''')
+                await conn.execute(
+                    'INSERT INTO "LiteLLM_TeamTable" (team_id, metadata) VALUES ($1, $2)',
+                    key_id, '{"fixture": true}',
+                )
+                await conn.execute('''
+                    INSERT INTO "LiteLLM_ProxyModelTable"
+                        (model_id, model_name, model_info, litellm_params, created_by, updated_by)
+                    VALUES ($1, $1, $2, '{}', 'pytest', 'pytest')
+                ''', key_id, '{"supports_vision": true}')
+            assert await logger._team_metadata(key_id) == {"fixture": True}
+            assert await logger._model_supports_vision(key_id)
             results = await asyncio.gather(*[
                 logger._reserve_tokens(
                     key_id=key_id, reservation_id=f"{key_id}:{i}", estimated_tokens=10, max_tokens=30, reset_duration=None,
