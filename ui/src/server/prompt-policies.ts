@@ -59,8 +59,8 @@ function validatePattern(pattern: string): string | undefined {
     const [first, second] = unbounded;
     const between = tokens.slice(first + 1, second - 1);
     if (between[0] === "?") between.shift(); // lazy suffix
-    const left = new RegExp(`^(?:${tokens[first - 1]})$`, "iu");
-    const right = new RegExp(`^(?:${tokens[second - 1]})$`, "iu");
+    const left = new RegExp(`^(?:${tokens[first - 1]})$`, "isu");
+    const right = new RegExp(`^(?:${tokens[second - 1]})$`, "isu");
     const delimiter = between.length === 1 && /^[^.*+?()[\]{}|^$\\]$/u.test(between[0]) ? between[0] : "";
     if (!delimiter || left.test(delimiter) || right.test(delimiter)) {
       return "Separate unbounded repetitions with a literal character excluded from both";
@@ -214,10 +214,6 @@ export class PromptPolicyStore {
     }
   }
 
-  async setTeamPolicyAssignments(id: string, ids: string[], token: string) {
-    return this.change(token, (client) => this.replaceTargetAssignments(client, "team", id, ids), { type: "team", id });
-  }
-
   async replaceTargetAssignments(client: PoolClient, type: "team" | "key", id: string, ids: string[]) {
     await this.validateIds(client, ids);
     await client.query("DELETE FROM prompt_policy_assignments WHERE target_type = $1 AND target_id = $2", [type, id]);
@@ -236,7 +232,7 @@ export class PromptPolicyStore {
     return mutateMetadata(this.pool, this.litellm, token, mutate, (client) => this.snapshot(client), target);
   }
 
-  private async snapshot(db: Pool | PoolClient) {
+  async snapshot(db: Pool | PoolClient) {
     const items = await this.policyRows(db);
     const assignments = await this.assignmentRows(db);
     const byTarget = new Map<string, Array<Record<string, unknown>>>();

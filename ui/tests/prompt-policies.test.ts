@@ -25,6 +25,11 @@ describe("prompt policy regex validation", () => {
   it("accepts portable character classes and explicit flags", () => {
     expect(ruleSchema.safeParse({ ...validRule, flags: ["ignore_case"] }).success).toBe(true);
   });
+
+  it("rejects overlapping dotall repeats separated by a newline", () => {
+    const result = ruleSchema.safeParse({ ...validRule, pattern: ".*\n.*x", flags: ["dotall"] });
+    expect(result.error?.issues[0].message).toContain("Separate unbounded");
+  });
 });
 
 it.each(["\\w+\\w+\\d", "[a-z]+[a-z]+[0-9]", "a+aa+", "[]", "[^]"])("rejects an incompatible pattern %s", (pattern) => {

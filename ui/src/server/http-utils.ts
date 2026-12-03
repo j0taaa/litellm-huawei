@@ -47,11 +47,6 @@ export function stringField(value: Record<string, unknown>, key: string): string
   return typeof value[key] === "string" && value[key] ? value[key] as string : null;
 }
 
-export function stringArrayField(value: Record<string, unknown>, key: string): string[] {
-  const field = value[key];
-  return Array.isArray(field) ? field.filter((item): item is string => typeof item === "string" && Boolean(item)) : [];
-}
-
 export function arrayFrom(value: unknown, ...keys: string[]): Array<Record<string, unknown>> {
   if (Array.isArray(value)) return value as Array<Record<string, unknown>>;
   if (!value || typeof value !== "object") return [];

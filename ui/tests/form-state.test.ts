@@ -23,6 +23,23 @@ it("clones the remaining key validity and leaves the new key active", () => {
   expect(payload.max_budget).toBe(0);
 });
 
+it("sends both vision flags as false and gives the Huawei flag precedence", () => {
+  const existing = {
+    model_name: "vision-model",
+    litellm_params: { model: "openai/vision-model" },
+    model_info: { supports_vision: true, huawei_maas: { supports_vision: true } }
+  };
+  const form = modelFormFromInfo(existing);
+  expect(form.supports_vision).toBe(true);
+  expect(modelPayload({ ...form, supports_vision: false }, existing)).toMatchObject({
+    model_info: { supports_vision: false, huawei_maas: { supports_vision: false } }
+  });
+  expect(modelFormFromInfo({
+    ...existing, model_info: { supports_vision: true, huawei_maas: { supports_vision: false } }
+  }).supports_vision).toBe(false);
+  expect(modelFormFromInfo({ ...existing, model_info: { supports_vision: true } }).supports_vision).toBe(true);
+});
+
 it("preserves cached and off-peak pricing when editing a flat-rate catalog model", () => {
   const rate = [{ start: 0, end: 100, tokenPriceUsdPerMillion: 1 }];
   const pricing = { input: rate, output: rate, cachedInput: rate,

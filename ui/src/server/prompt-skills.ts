@@ -148,10 +148,6 @@ export class PromptSkillStore {
     }
   }
 
-  async setTeamSkillAssignments(id: string, ids: string[], token: string) {
-    return this.change(token, (client) => this.replaceTargetAssignments(client, "team", id, ids), { type: "team", id });
-  }
-
   async replaceTargetAssignments(client: PoolClient, type: "team" | "key", id: string, ids: string[]) {
     await this.validateIds(client, ids);
     await client.query("DELETE FROM prompt_skill_assignments WHERE target_type = $1 AND target_id = $2", [type, id]);
@@ -170,7 +166,7 @@ export class PromptSkillStore {
     return mutateMetadata(this.pool, this.litellm, token, mutate, (client) => this.snapshot(client), target);
   }
 
-  private async snapshot(db: Pool | PoolClient) {
+  async snapshot(db: Pool | PoolClient) {
     const items = await this.skillRows(db);
     const assignments = await this.assignmentRows(db);
     const byTarget = new Map<string, Array<Record<string, unknown>>>();

@@ -202,7 +202,7 @@ export function ModelsPage() {
               <td data-label="Name">{model.model_name}{model.display_name && model.display_name !== model.model_name && <small className="muted model-display">{model.display_name}</small>}</td>
               <td data-label="Upstream">{model.litellm_params?.model || "-"}</td>
               <td data-label="Provider" title={rawProviderLabel(model)}>{providerLabel(model)}</td>
-              <td data-label="Vision">{model.model_info?.huawei_maas?.supports_vision || model.model_info?.supports_vision ? "Yes" : "No"}</td>
+              <td data-label="Vision">{(model.model_info?.huawei_maas?.supports_vision ?? model.model_info?.supports_vision) ? "Yes" : "No"}</td>
               <td data-label="Context">{model.model_info?.max_input_tokens || "-"}</td>
               <td data-label="Output">{model.model_info?.max_output_tokens || "-"}</td>
               <td data-label="Input / 1M">{perMillion(model.model_info?.input_cost_per_token)}</td>

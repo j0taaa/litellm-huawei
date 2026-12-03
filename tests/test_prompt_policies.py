@@ -91,3 +91,10 @@ def test_replacements_are_literal_and_responses_metadata_stays_private(replaceme
 def test_adjacent_and_overlapping_unbounded_repeats_are_rejected(pattern):
     with pytest.raises(ValueError, match="Separate unbounded"):
         prompt_policy_rules_from_metadata(metadata({"id": "unsafe", "pattern": pattern, "action": "block"}))
+
+
+def test_dotall_does_not_treat_newline_as_a_safe_delimiter():
+    with pytest.raises(ValueError, match="Separate unbounded"):
+        prompt_policy_rules_from_metadata(metadata({
+            "id": "unsafe", "pattern": ".*\n.*x", "flags": ["dotall"], "action": "block",
+        }))

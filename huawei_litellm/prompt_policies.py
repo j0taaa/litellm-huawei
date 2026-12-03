@@ -82,7 +82,7 @@ def _compile_pattern(pattern: str, flags: int):
         if between[:1] == ["?"]:
             between = between[1:]
         if (len(between) != 1 or len(between[0]) != 1 or between[0] in ".*+?()[]{}|^$\\" or
-                any(re.fullmatch(tokens[i - 1], between[0], re.IGNORECASE) for i in unbounded)):
+                any(re.fullmatch(tokens[i - 1], between[0], re.IGNORECASE | re.DOTALL) for i in unbounded)):
             raise ValueError("Separate unbounded repetitions with a literal character excluded from both")
 
     # Validate against Python re before compiling with the timeout-capable engine.

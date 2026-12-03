@@ -1,6 +1,6 @@
 # Better UI deployment
 
-The UI reads `LITELLM_UI_URL` from its container environment. For a release Compose install, add it under `services.maas-ui.environment` in a local override. `VITE_LITELLM_UI_URL` remains a fallback for existing builds.
+The release Compose file passes `LITELLM_UI_URL` from `.env` into the UI container. `VITE_LITELLM_UI_URL` remains a fallback for existing builds.
 
 Set `UI_SECURE_COOKIES=true` behind HTTPS and set `UI_PUBLIC_ORIGIN` to the public origin if the proxy rewrites Host. `UI_TRUST_PROXY` accepts comma-separated proxy CIDRs. It defaults to an empty list, including in secure-cookie mode. Set the CIDR of your reverse proxy explicitly, for example `192.0.2.0/24` on a documentation network. Set `LITELLM_UI_URL` to the public admin URL. LiteLLM must also trust the network through which the UI connects for the forwarded login IP to reach its limiter.
 

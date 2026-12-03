@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/server/config";
 import { buildApp } from "../src/server/index";
 import { HttpError, LiteLLMClient } from "../src/server/litellm";
+import { PromptSkillStore } from "../src/server/prompt-skills";
 import { hashKey, SessionStore } from "../src/server/session";
 
 const dbUrl = process.env.UI_ISOLATED_DATABASE_URL;
@@ -181,11 +182,13 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
   it("aggregates the same results as direct SQL and scopes both the UI and CSV to the user", async () => {
     await pool.query(`
       INSERT INTO "LiteLLM_SpendLogs"
-        (request_id,call_type,api_key,spend,"startTime","endTime",model,"user",end_user)
+        (request_id,call_type,api_key,spend,"startTime","endTime",model,"user",end_user,metadata,team_id)
       SELECT $1 || i, CASE WHEN i = 12 THEN '/v1/models' ELSE 'acompletion' END,
              CASE WHEN i = 11 THEN $3 ELSE $2 END, i * 0.01, now() - i * interval '1 second', now(), $1,
              CASE WHEN i = 11 THEN $4 WHEN i = 13 THEN NULL ELSE $5 END,
-             CASE WHEN i = 0 THEN 'recorded-end-user' ELSE NULL END
+             CASE WHEN i = 0 THEN 'recorded-end-user' ELSE NULL END,
+             CASE WHEN i = 0 THEN '{"user_api_key_alias":"Recorded alias"}'::jsonb ELSE '{}'::jsonb END,
+             CASE WHEN i = 0 THEN '' ELSE NULL END
       FROM generate_series(0,13) i
     `, [prefix, target, hashKey(tokenFor(admin)), admin, internal]);
     const result = await pool.query(`
@@ -197,11 +200,20 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
     const requestStats = (suffix: string, query: string) => app.inject({
       url: `/api/stats${suffix}?model=${prefix}&timeframe=all&${query}`, cookies
     });
-    await pool.query('UPDATE "LiteLLM_VerificationToken" SET user_id = $1 WHERE token = $2', [nextOwner, target]);
+    await pool.query('UPDATE "LiteLLM_VerificationToken" SET key_alias = $1 WHERE token = $2', ["Renamed key", target]);
+    const renamed = (await requestStats("", "")).json();
+    expect(renamed.recent[0].api_key).toBe("Recorded alias");
+    expect(renamed.recent[1].api_key).toBe("Renamed key");
+    expect(renamed.byKey[0].name).toBe("Recorded alias");
+    await pool.query('UPDATE "LiteLLM_VerificationToken" SET user_id = $1, key_alias = $2 WHERE token = $3',
+      [nextOwner, "New owner alias", target]);
     const main = await requestStats("", "zone=utc8");
     expect(main.statusCode).toBe(200);
     expect(main.json().totals).toMatchObject(result.rows[0]);
     expect(main.json().recent).toHaveLength(10);
+    expect(main.json().recent[0]).toMatchObject({ api_key: "Recorded alias", team_id: "No team" });
+    expect(main.json().recent[1].api_key).toBe("Unlabelled key");
+    expect(main.json().byTeam).toEqual([{ id: "none", name: "No team", requests: 11, spend: result.rows[0].spend }]);
     expect(main.json().timeSeries[0].start).toMatch(/\+08:00$/);
     expect((await requestStats("", "includeNonLlm=true")).json().totals.requests).toBe(12);
     expect((await requestStats("", "page=2")).json().recent).toHaveLength(1);
@@ -215,7 +227,8 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
       cookies: { maas_ui_session: newCookie } });
     expect(reassigned.json().totals.requests).toBe(0);
     expect(reassigned.body).not.toContain("recorded-end-user");
-    expect(csv.body).toContain("User key");
+    expect(csv.body).toContain("Recorded alias");
+    expect(csv.body).not.toContain("New owner alias");
     expect((await requestStats(`/keys/${hashKey(tokenFor(admin))}`, "")).statusCode).toBe(403);
     expect((await requestStats("", "start_date=unexpected")).statusCode).toBe(400);
   });
@@ -284,6 +297,90 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
     } finally {
       intercept = undefined;
       await pool.query("DELETE FROM prompt_policies WHERE id = $1", [policy]);
+    }
+  });
+
+  it("validates team assignments, rolls back failed creates and edits, and permits retry", async () => {
+    const app = await appPromise;
+    const headers = { origin };
+    const cookies = { maas_ui_session: adminCookie };
+    const teamId = `${prefix}-team`;
+    const policy = `${prefix}-team-policy`;
+    const skill = `${prefix}-team-skill`;
+    const create = (payload: Record<string, unknown>) => app.inject({ method: "POST", url: "/api/teams", headers, cookies,
+      payload: { team_alias: "Original alias", ...payload } });
+    const edit = (payload: Record<string, unknown>) => app.inject({ method: "PATCH", url: `/api/teams/${teamId}`, headers, cookies, payload });
+    const status = async () => (await pool.query(`
+      SELECT (SELECT count(*)::int FROM prompt_policy_assignments WHERE target_id = $1) AS policies,
+             (SELECT count(*)::int FROM prompt_skill_assignments WHERE target_id = $1) AS skills
+    `, [teamId])).rows[0];
+    let team: Record<string, unknown> | undefined;
+    let propagation: "ok" | "fail" | "external" = "ok";
+    intercept = async (url, init) => {
+      if (url === "/team/new") {
+        team = JSON.parse(String(init?.body));
+        return team;
+      }
+      if (url === "/team/delete") {
+        expect(JSON.parse(String(init?.body)).team_ids).toEqual([team?.team_id]);
+        team = undefined;
+        return { ok: true };
+      }
+      if (url.startsWith("/team/info?")) return { team_info: team };
+      if (url === "/team/update") {
+        team = { ...team, ...JSON.parse(String(init?.body)) };
+        return { data: team };
+      }
+      if (url.startsWith("/key/list?")) {
+        if (propagation === "external") team = { ...team, team_alias: "External alias", metadata: { keep: true, external: true } };
+        if (propagation !== "ok") throw new HttpError(502, "Injected team key propagation failure");
+        return { keys: [] };
+      }
+    };
+    const replaceSkill = vi.spyOn(PromptSkillStore.prototype, "replaceTargetAssignments");
+    try {
+      const previousCalls = request.mock.calls.length;
+      expect((await create({ prompt_policy_ids: [`${prefix}-missing`] })).statusCode).toBe(400);
+      expect((await create({ prompt_skill_ids: [3] })).statusCode).toBe(400);
+      expect((await edit({ prompt_policy_ids: [false] })).statusCode).toBe(400);
+      expect(request.mock.calls).toHaveLength(previousCalls);
+      expect(team).toBeUndefined();
+
+      await pool.query("INSERT INTO prompt_policies (id, name) VALUES ($1, $1)", [policy]);
+      await pool.query("INSERT INTO prompt_skills (id, name, instructions) VALUES ($1, $1, 'Fixture')", [skill]);
+      const assignments = { prompt_policy_ids: [policy], prompt_skill_ids: [skill] };
+      replaceSkill.mockRejectedValueOnce(new HttpError(502, "Injected skill assignment failure"));
+      expect((await create({ team_id: teamId, ...assignments })).statusCode).toBe(502);
+      expect(team).toBeUndefined();
+      expect(await status()).toEqual({ policies: 0, skills: 0 });
+
+      expect((await create({ team_id: teamId, metadata: { keep: true } })).statusCode).toBe(200);
+      const payload = { team_alias: "New alias", metadata: { added: true }, ...assignments };
+      replaceSkill.mockRejectedValueOnce(new HttpError(502, "Injected skill assignment failure"));
+      expect((await edit(payload)).statusCode).toBe(502);
+      expect(team).toMatchObject({ team_alias: "Original alias", metadata: { keep: true } });
+      expect(await status()).toEqual({ policies: 0, skills: 0 });
+
+      propagation = "fail";
+      expect((await edit(payload)).json().error).toBe("Injected team key propagation failure");
+      expect(team).toMatchObject({ team_alias: "Original alias" });
+      expect(team?.metadata).toEqual({ keep: true });
+      expect(await status()).toEqual({ policies: 0, skills: 0 });
+
+      propagation = "external";
+      expect((await edit(payload)).json().error).toContain("Some LiteLLM changes could not be restored");
+      expect(team).toMatchObject({ team_alias: "External alias", metadata: { keep: true, external: true } });
+      expect(await status()).toEqual({ policies: 0, skills: 0 });
+
+      propagation = "ok";
+      expect((await edit(payload)).statusCode).toBe(200);
+      expect(team).toMatchObject({ team_alias: "New alias", metadata: { keep: true, external: true, added: true } });
+      expect(await status()).toEqual({ policies: 1, skills: 1 });
+    } finally {
+      replaceSkill.mockRestore();
+      intercept = undefined;
+      await pool.query("DELETE FROM prompt_policies WHERE id = $1", [policy]);
+      await pool.query("DELETE FROM prompt_skills WHERE id = $1", [skill]);
     }
   });
 

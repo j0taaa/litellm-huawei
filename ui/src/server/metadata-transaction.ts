@@ -26,7 +26,7 @@ export async function withMetadataLock<T>(
       // Keep the lock until the attempted upstream changes are compensated.
       await inBatches(undo, (run) => run(), true);
     } catch {
-      throw new HttpError(502, "The change was rolled back. Some LiteLLM changes could not be restored. Retry to reconcile them.");
+      throw new HttpError(502, "Some LiteLLM changes could not be restored. Review the current state before retrying.");
     } finally {
       await client.query("ROLLBACK");
     }
@@ -36,45 +36,80 @@ export async function withMetadataLock<T>(
   }
 }
 
-export async function updateKey(
-  liteLLM: LiteLLMClient, token: string, id: string, existing: Record<string, unknown>,
-  payload: Record<string, unknown>, compensate: (run: () => Promise<unknown>) => void
+export async function updateWithCompensation<T>(
+  existing: Record<string, unknown>, payload: Record<string, unknown>,
+  compensate: (run: () => Promise<unknown>) => void,
+  read: () => Promise<Record<string, unknown>>,
+  write: (changes: Record<string, unknown>) => Promise<T>,
+  writtenFields?: (result: T) => Record<string, unknown>
 ) {
-  const previous = (existing.metadata ?? {}) as Record<string, unknown>;
-  const next = (payload.metadata ?? {}) as Record<string, unknown>;
-  const fields = [...new Set([...Object.keys(previous), ...Object.keys(next)])]
-    .filter((field) => !isDeepStrictEqual(previous[field], next[field]));
-  const update = (changes: Record<string, unknown>) => liteLLM.request("/key/update", token, {
-    method: "POST", body: JSON.stringify({ ...changes, key: id })
-  });
+  let written = payload;
   compensate(async () => {
+    const previousMetadata = (existing.metadata ?? {}) as Record<string, unknown>;
+    const writtenMetadata = (written.metadata ?? {}) as Record<string, unknown>;
+    const metadataFields = Object.hasOwn(written, "metadata")
+      ? [...new Set([...Object.keys(previousMetadata), ...Object.keys(writtenMetadata)])]
+        .filter((field) => !isDeepStrictEqual(previousMetadata[field], writtenMetadata[field]))
+      : [];
+    const fields = Object.keys(written).filter((field) =>
+      !["metadata", "key", "spend"].includes(field) &&
+      !isDeepStrictEqual(existing[field] ?? null, written[field] ?? null)
+    );
+    if (!fields.length && !metadataFields.length) return;
+    let skipped = false;
     for (let attempt = 0; ; attempt++) {
       try {
-        const current = await liteLLM.keyInfo(token, id);
+        // Read again just before restoring. LiteLLM has no conditional update, so an
+        // external writer between this read and the write can still race the restore.
+        const current = await read();
         if (current.deleted_at) return;
         const metadata = { ...((current.metadata ?? {}) as Record<string, unknown>) };
         const changes: Record<string, unknown> = {};
-        for (const field of fields) {
-          if (!isDeepStrictEqual(metadata[field], next[field])) continue;
-          if (Object.hasOwn(previous, field)) metadata[field] = previous[field];
+        skipped = false;
+        for (const field of metadataFields) {
+          if (isDeepStrictEqual(metadata[field], previousMetadata[field])) continue;
+          if (!isDeepStrictEqual(metadata[field], writtenMetadata[field])) {
+            skipped = true;
+            continue;
+          }
+          if (Object.hasOwn(previousMetadata, field)) metadata[field] = previousMetadata[field];
           else delete metadata[field];
         }
         if (!isDeepStrictEqual(metadata, current.metadata ?? {})) changes.metadata = metadata;
-        for (const [field, value] of Object.entries(payload)) {
-          if (field === "metadata" || field === "key" || field === "spend") continue;
-          if (isDeepStrictEqual(current[field], value) && !isDeepStrictEqual(existing[field], value)) {
-            changes[field] = existing[field] ?? null;
-          }
+        for (const field of fields) {
+          if (isDeepStrictEqual(current[field] ?? null, existing[field] ?? null)) continue;
+          if (isDeepStrictEqual(current[field] ?? null, written[field] ?? null)) changes[field] = existing[field] ?? null;
+          else skipped = true;
         }
-        if (Object.keys(changes).length) await update(changes);
-        return;
+        if (Object.keys(changes).length) await write(changes);
+        break;
       } catch (failure) {
         if (failure instanceof HttpError && failure.statusCode === 404) return;
         if (attempt === 1) throw failure;
       }
     }
+    if (skipped) throw new Error("A concurrent LiteLLM edit prevented compensation");
   });
-  return update(payload);
+  const result = await write(payload);
+  if (writtenFields) {
+    const actual = writtenFields(result);
+    written = Object.fromEntries(Object.entries(payload).map(([field, value]) =>
+      [field, Object.hasOwn(actual, field) ? actual[field] : value]
+    ));
+  }
+  return result;
+}
+
+export function updateKey(
+  liteLLM: LiteLLMClient, token: string, id: string, existing: Record<string, unknown>,
+  payload: Record<string, unknown>, compensate: (run: () => Promise<unknown>) => void
+) {
+  return updateWithCompensation(existing, payload, compensate, () => liteLLM.keyInfo(token, id),
+    (changes) => liteLLM.request<Record<string, unknown>>("/key/update", token, {
+      method: "POST", body: JSON.stringify({ ...changes, key: id })
+    }),
+    (result) => result ?? {}
+  );
 }
 
 type AssignmentTable = "prompt_policy_assignments" | "prompt_skill_assignments";
@@ -105,23 +140,29 @@ export async function mutateMetadata<T>(
 ): Promise<T> {
   return withMetadataLock(pool, async (client, compensate) => {
     const result = await mutate(client);
-    const metadataFor = await snapshot(client);
-    const apply = async (key: KeyMetadataRow) => {
-      const id = key.token;
-      if (!id || (target?.type === "team" && target.id !== key.team_id)) return;
-      const metadata = metadataFor(key);
-      if (isDeepStrictEqual(key.metadata || {}, metadata)) return;
-      await updateKey(liteLLM, token, id, key, { metadata }, compensate);
-    };
-    if (target?.type === "key") {
-      const key = await liteLLM.keyInfo(token, target.id);
-      if (key.deleted_at) throw new HttpError(404, "Key no longer exists");
-      await apply(key);
-    } else {
-      for await (const keys of liteLLM.keyPages(token)) await inBatches(keys, apply);
-    }
+    await propagateKeyMetadata(liteLLM, token, await snapshot(client), compensate, target);
     return result;
   });
+}
+
+export async function propagateKeyMetadata(
+  liteLLM: LiteLLMClient, token: string, metadataFor: MetadataForKey,
+  compensate: (run: () => Promise<unknown>) => void, target?: { id: string; type: "team" | "key" }
+) {
+  const apply = async (key: KeyMetadataRow) => {
+    const id = key.token;
+    if (!id || (target?.type === "team" && target.id !== key.team_id)) return;
+    const metadata = metadataFor(key);
+    if (isDeepStrictEqual(key.metadata || {}, metadata)) return;
+    await updateKey(liteLLM, token, id, key, { metadata }, compensate);
+  };
+  if (target?.type === "key") {
+    const key = await liteLLM.keyInfo(token, target.id);
+    if (key.deleted_at) throw new HttpError(404, "Key no longer exists");
+    await apply(key);
+  } else {
+    for await (const keys of liteLLM.keyPages(token)) await inBatches(keys, apply);
+  }
 }
 
 async function inBatches<T>(items: T[], apply: (item: T) => Promise<unknown>, finishAll = false) {

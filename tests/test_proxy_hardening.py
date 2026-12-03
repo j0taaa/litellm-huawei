@@ -161,13 +161,13 @@ def test_postgres_metadata_vision_concurrency_and_settlement(monkeypatch):
                 ''')
                 await conn.execute(
                     'INSERT INTO "LiteLLM_TeamTable" (team_id, metadata) VALUES ($1, $2)',
-                    key_id, '{"fixture": true}',
+                    key_id, {"fixture": True},
                 )
                 await conn.execute('''
                     INSERT INTO "LiteLLM_ProxyModelTable"
                         (model_id, model_name, model_info, litellm_params, created_by, updated_by)
-                    VALUES ($1, $1, $2, '{}', 'pytest', 'pytest')
-                ''', key_id, '{"supports_vision": true}')
+                    VALUES ($1, $1, $2, $3, 'pytest', 'pytest')
+                ''', key_id, {"supports_vision": True}, {})
             assert await logger._team_metadata(key_id) == {"fixture": True}
             assert await logger._model_supports_vision(key_id)
             results = await asyncio.gather(*[
@@ -193,7 +193,13 @@ def test_postgres_metadata_vision_concurrency_and_settlement(monkeypatch):
                 row = await conn.fetchrow("SELECT used_tokens, reserved_tokens FROM huawei_token_budget_windows WHERE key_id=$1", key_id)
                 assert tuple(row) == (0, 10)
         finally:
-            await pool.close()
+            try:
+                async with pool.acquire() as conn, conn.transaction():
+                    await conn.execute('DELETE FROM "LiteLLM_ProxyModelTable" WHERE model_id = $1', key_id)
+                    await conn.execute('DELETE FROM "LiteLLM_TeamTable" WHERE team_id = $1', key_id)
+                    await conn.execute("DELETE FROM huawei_token_budget_windows WHERE key_id = $1", key_id)
+            finally:
+                await pool.close()
 
     run(check())
 

@@ -46,27 +46,32 @@ export class SqlStats {
     const parentKey = `COALESCE(NULLIF(l.metadata #>> '{spend_logs_metadata,huawei_parent_key_id}', ''),
                                 NULLIF(l.metadata->>'huawei_parent_key_id', ''), NULLIF(l.api_key, ''), 'unknown')`;
     const modelName = `COALESCE(NULLIF(l.model_group, ''), NULLIF(l.model, ''), 'unknown')`;
+    const recordedAlias = `COALESCE(NULLIF(l.metadata->>'user_api_key_alias', ''), NULLIF(l.metadata->>'key_alias', ''))`;
+    const liveAlias = `NULLIF(k.key_alias, '')`;
+    const teamId = `COALESCE(NULLIF(l.team_id, ''), 'none')`;
+    const teamName = `COALESCE(NULLIF(t.team_alias, ''), NULLIF(l.team_id, ''), 'No team')`;
     const clauses = [`l."startTime" <= (now() AT TIME ZONE 'UTC') + interval '2 minutes'`];
     if (timeframe !== "all") clauses.push(`l."startTime" >= (now() AT TIME ZONE 'UTC') - ${parameter(hoursByTimeframe[timeframe])}::int * interval '1 hour'`);
     if (options.includeNonLlm !== "true") {
       clauses.push(`(l.call_type = ANY(${parameter(inferenceCalls)}::text[]) OR l.call_type ~ ':(streamGenerateContent|generateContent)$')`);
     }
-    if (userId) clauses.push(`l."user" = ${parameter(userId)}`);
+    const owner = userId ? parameter(userId) : null;
+    if (owner) clauses.push(`l."user" = ${owner}`);
     if (key) clauses.push(`${parentKey} = ${parameter(key)}`);
-    if (team) clauses.push(`COALESCE(NULLIF(l.team_id, ''), 'none') = ${parameter(team)}`);
+    if (team) clauses.push(`${teamId} = ${parameter(team)}`);
     if (model) clauses.push(`${modelName} = ${parameter(model)}`);
 
     const from = `
       FROM "LiteLLM_SpendLogs" l
-      LEFT JOIN "LiteLLM_VerificationToken" k ON k.token = ${parentKey}
-      LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = l.team_id
+      LEFT JOIN "LiteLLM_VerificationToken" k ON k.token = ${parentKey}${owner ? ` AND k.user_id = ${owner}` : ""}
+      LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = NULLIF(l.team_id, '')
       WHERE ${clauses.join(" AND ")}
     `;
     const offset = (page - 1) * pageSize;
     const ordered = `
       SELECT to_char(l."startTime", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "startTime",
-             ${modelName} AS model, COALESCE(NULLIF(k.key_alias,''), NULLIF(l.metadata->>'key_alias',''), 'Unlabelled key') AS api_key,
-             COALESCE(t.team_alias, l.team_id, 'none') AS team_id, l.spend, l.prompt_tokens, l.completion_tokens,
+             ${modelName} AS model, COALESCE(${recordedAlias}, ${liveAlias}, 'Unlabelled key') AS api_key,
+             ${teamName} AS team_id, l.spend, l.prompt_tokens, l.completion_tokens,
              l.total_tokens, l.end_user, l.request_id, l.call_type
       ${from} ORDER BY l."startTime" DESC, l.request_id DESC
     `;
@@ -93,14 +98,13 @@ export class SqlStats {
         SELECT l."startTime" AS started,
                date_trunc(${parameter(bucket)}, l."startTime" + interval '${shift} hours') AS period,
                ${modelName} AS model, ${parentKey} AS key_id,
-               COALESCE(NULLIF(l.team_id, ''), 'none') AS team_id,
-               COALESCE(NULLIF(k.key_alias, ''), NULLIF(l.metadata->>'key_alias',''), 'Unlabelled key') AS key_alias,
-               COALESCE(NULLIF(t.team_alias, ''), l.team_id, 'No team') AS team_alias,
+               ${teamId} AS team_id, ${recordedAlias} AS recorded_alias,
+               ${liveAlias} AS live_alias, ${teamName} AS team_alias,
                l.spend, l.prompt_tokens, l.completion_tokens, l.total_tokens
         ${from}
       )
       SELECT model, key_id, team_id, COALESCE(model, key_id, team_id) AS id,
-             CASE WHEN key_id IS NOT NULL THEN max(key_alias)
+             CASE WHEN key_id IS NOT NULL THEN COALESCE(max(recorded_alias), max(live_alias), 'Unlabelled key')
                   WHEN team_id IS NOT NULL THEN max(team_alias) ELSE model END AS name,
              to_char(period, 'YYYY-MM-DD"T"HH24:MI:SS') AS period,
              COALESCE(sum(spend), 0) AS spend, count(*)::int AS requests,

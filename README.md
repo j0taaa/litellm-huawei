@@ -108,6 +108,8 @@ The simple UI can create keys that are only usable on selected weekdays and, opt
 
 Days use ISO weekdays, where `1` is Monday and `7` is Sunday. If `start` and `end` are omitted, the key is available all day on the selected days.
 
+Better UI serializes changes to prompt policy and skill assignments in PostgreSQL. If an upstream update needs to be undone, the UI re-reads the LiteLLM record immediately before restoring fields and reports any fields it skips because another writer changed them. LiteLLM has no conditional update, so an external writer can still race the restore between the read and the write.
+
 ## Development
 
 For local development from a checkout:

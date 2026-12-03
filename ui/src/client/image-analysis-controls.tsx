@@ -93,5 +93,5 @@ function openRouterModelId(model: string): string {
 }
 
 function modelSupportsVision(model: ModelInfo): boolean {
-  return Boolean(model.model_info?.huawei_maas?.supports_vision || model.model_info?.supports_vision);
+  return Boolean(model.model_info?.huawei_maas?.supports_vision ?? model.model_info?.supports_vision);
 }

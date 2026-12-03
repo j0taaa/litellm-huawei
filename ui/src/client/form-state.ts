@@ -416,7 +416,7 @@ export function modelFormFromInfo(model: ModelInfo): ModelFormState {
     input_cost_per_million: costPerMillionString(model.model_info?.input_cost_per_token),
     output_cost_per_million: costPerMillionString(model.model_info?.output_cost_per_token),
     tiered_pricing: Boolean(huaweiMaaS?.tiered_pricing),
-    supports_vision: Boolean(huaweiMaaS?.supports_vision || model.model_info?.supports_vision),
+    supports_vision: Boolean(huaweiMaaS?.supports_vision ?? model.model_info?.supports_vision),
     pricing_ranges: pricingRanges.length ? pricingRanges : defaultPricingRanges(
       costPerMillionString(model.model_info?.input_cost_per_token),
       costPerMillionString(model.model_info?.output_cost_per_token)
@@ -470,7 +470,7 @@ export function modelPayload(form: ModelFormState, existing: ModelInfo | null): 
           ? { input: [], output: [] } : {})
       }
     }),
-    supports_vision: form.supports_vision ? true : undefined
+    supports_vision: form.supports_vision
   });
   return {
     model_name: form.model_name,
