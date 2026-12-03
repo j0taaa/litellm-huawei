@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
+
+import regex
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,18 +34,49 @@ class PromptPolicyBlocked(Exception):
         self.match = match
 
 
+REGEX_TIMEOUT_SECONDS = 0.025
+MAX_PATTERN_LENGTH = 4096
+
+
+@lru_cache(maxsize=512)
+def _compile_pattern(pattern: str, flags: int):
+    if len(pattern) > MAX_PATTERN_LENGTH:
+        raise ValueError(f"pattern exceeds {MAX_PATTERN_LENGTH} characters")
+    # Validate against Python re before compiling with the timeout-capable engine.
+    re.compile(pattern, flags)
+    return regex.compile(pattern, flags | regex.VERSION0)
+
+
+def apply_helper_text_policies(text: str, metadata: dict[str, Any] | None) -> str:
+    return _apply_prompt_policies({"input": text}, metadata, include_append=False).data["input"]
+
+
 def apply_prompt_policies(data: dict[str, Any], metadata: dict[str, Any] | None) -> PromptPolicyResult:
+    return _apply_prompt_policies(data, metadata, include_append=True)
+
+
+def _apply_prompt_policies(data: dict[str, Any], metadata: dict[str, Any] | None, *, include_append: bool) -> PromptPolicyResult:
     rules = prompt_policy_rules_from_metadata(metadata)
     if not rules:
         return PromptPolicyResult(data=data, matches=())
 
     matches: list[dict[str, Any]] = []
+    targets = _user_text_targets(data)
     for rule in rules:
-        for target in _user_text_targets(data):
+        if rule.action == "append" and not include_append:
+            continue
+        compiled = _compile_pattern(rule.pattern, rule.flags)
+        for target in targets:
             value = target.get()
-            compiled = re.compile(rule.pattern, rule.flags)
-            if not compiled.search(value):
-                continue
+            try:
+                if not compiled.search(value, timeout=REGEX_TIMEOUT_SECONDS):
+                    continue
+                if rule.action == "redact":
+                    target.set(compiled.sub(rule.replacement, value, timeout=REGEX_TIMEOUT_SECONDS))
+            except TimeoutError as exc:
+                raise ValueError(f"regex evaluation timed out for rule {rule.id}") from exc
+            except (regex.error, IndexError) as exc:
+                raise ValueError(f"invalid replacement for rule {rule.id}") from exc
             match = {
                 "policy_id": rule.policy_id,
                 "policy_name": rule.policy_name,
@@ -54,8 +88,6 @@ def apply_prompt_policies(data: dict[str, Any], metadata: dict[str, Any] | None)
             matches.append(match)
             if rule.action == "block":
                 raise PromptPolicyBlocked(match)
-            if rule.action == "redact":
-                target.set(compiled.sub(rule.replacement, value))
             if rule.action == "append":
                 appended = f"{target.get()}\n\nAdditional instruction:\n{rule.append_text}"
                 target.set(appended)
@@ -100,8 +132,8 @@ def _parse_rule(raw: Any, *, policy_id: str, policy_name: str, source: str) -> P
     rule_id = _string(raw.get("id")) or pattern
     flags = _regex_flags(raw.get("flags"))
     try:
-        re.compile(pattern, flags)
-    except re.error as exc:
+        _compile_pattern(pattern, flags)
+    except (re.error, regex.error, ValueError, OverflowError, RecursionError) as exc:
         raise ValueError(f"invalid regex for rule {rule_id}: {exc}") from exc
     return PromptPolicyRule(
         policy_id=policy_id,
@@ -138,22 +170,37 @@ class _TextTarget:
 
 def _user_text_targets(data: dict[str, Any]) -> list[_TextTarget]:
     targets: list[_TextTarget] = []
-    messages = data.get("messages")
-    if isinstance(messages, list):
+
+    def add(container, field):
+        if isinstance(container[field], str):
+            targets.append(_TextTarget(
+                lambda: container[field],
+                lambda value: container.__setitem__(field, value),
+            ))
+
+    for field in ("messages", "input"):
+        messages = data.get(field)
+        if not isinstance(messages, list):
+            continue
         for message in messages:
             if not isinstance(message, dict) or message.get("role") != "user":
                 continue
             content = message.get("content")
             if isinstance(content, str):
-                targets.append(_TextTarget(lambda message=message: message["content"], lambda value, message=message: message.__setitem__("content", value)))
+                add(message, "content")
             elif isinstance(content, list):
                 for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-                        targets.append(_TextTarget(lambda part=part: part["text"], lambda value, part=part: part.__setitem__("text", value)))
+                    if isinstance(part, dict) and part.get("type") in ("text", "input_text") and "text" in part:
+                        add(part, "text")
 
-    for key in ("prompt", "input"):
-        if isinstance(data.get(key), str):
-            targets.append(_TextTarget(lambda key=key: data[key], lambda value, key=key: data.__setitem__(key, value)))
+    for field in ("prompt", "input"):
+        if isinstance(data.get(field), str):
+            add(data, field)
+
+    prompts = data.get("prompt")
+    if isinstance(prompts, list):
+        for index in range(len(prompts)):
+            add(prompts, index)
     return targets
 
 

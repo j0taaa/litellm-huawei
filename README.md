@@ -49,12 +49,14 @@ Clone this repository only if you want to develop the project or build images lo
 
 - `config-sync` fetches the Huawei MaaS catalog and writes `generated/config.yaml`, `generated/huawei_catalog.json`, and `generated/model_seed.json`.
 - `db` runs Postgres for LiteLLM keys, teams, budgets, usage, models, and admin state.
-- `litellm` starts from a small custom image layered on `ghcr.io/berriai/litellm:v1.112.1`, adds `asyncpg` for the quota callback, and runs with `STORE_MODEL_IN_DB=True`.
+- `litellm` starts from a small custom image layered on `ghcr.io/berriai/litellm:v1.112.1`, adds the database client, regex timeout support, and local helper authentication, and runs with `STORE_MODEL_IN_DB=True`.
 - `model-seed` waits for LiteLLM health, deletes existing DB-backed Huawei MaaS models, and recreates them in LiteLLM’s DB from the latest catalog seed.
 - `maas-ui` provides Huawei LiteLLM UI for LiteLLM login, key management, team management, model management, prompt policies, testing, and usage stats.
 - Each Huawei model routes to the MaaS OpenAI-compatible endpoint with `model: <huawei-model-id>` and `custom_llm_provider: openai`.
 - Static LiteLLM pricing is set from the first price range so standard LiteLLM metadata works.
-- `custom_callbacks.py` reads the saved catalog, logs exact Huawei MaaS cost, and enforces optional Huawei token quotas and access schedules stored on keys and teams.
+- `custom_callbacks.py` prices catalog models using provider-reported cached input tokens and the rate in force when the request arrived. DeepSeek's off-peak window is 21:00 to 08:00 (UTC+8). Models configured only in the dashboard use LiteLLM's configured native rates. Dashboard tier ranges for models absent from the catalog are stored for display and do not affect recorded spend.
+- `custom_callbacks.py` enforces optional Huawei token quotas and access schedules stored on keys and teams. The web-search planner and image extractor use the original verified LiteLLM credential, so that credential must also allow the helper models and have enough budget. The helper credential and authentication header travel only to the loopback LiteLLM listener.
+- Prompt policies run on user input before helper calls. The proxy applies block and redact rules to image extraction, generated search queries, and retrieved context. Append rules apply to user input only. Use Python `re` syntax with portable character classes, literal characters, plain or noncapturing groups, and repetitions on individual characters or classes in the UI. The callback also accepts older stored Python-compatible rules and rejects requests when a rule is invalid or takes longer than 25 ms per match or replacement.
 
 ## Configuration
 

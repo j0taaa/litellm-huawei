@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 
@@ -45,11 +46,32 @@ def range_cost_usd(token_count: int, ranges: list[dict[str, Any]]) -> float:
     return total
 
 
-def model_cost_usd(model: dict[str, Any], prompt_tokens: int, completion_tokens: int) -> float:
+def model_cost_usd(
+    model: dict[str, Any],
+    prompt_tokens: int,
+    completion_tokens: int,
+    *,
+    cached_tokens: int = 0,
+    at: datetime | None = None,
+) -> float:
     pricing = model["pricing"]
-    return range_cost_usd(prompt_tokens, pricing["input"]) + range_cost_usd(
-        completion_tokens,
-        pricing["output"],
+    off_peak = pricing.get("offPeak")
+    if off_peak:
+        local_time = (at or datetime.now(timezone.utc)).astimezone(
+            timezone(timedelta(hours=off_peak["utcOffsetHours"]))
+        )
+        start = off_peak["startHour"]
+        end = off_peak["endHour"]
+        duration = (end - start) % 24
+        if (local_time.hour - start) % 24 < duration:
+            pricing = off_peak
+
+    cached_rates = pricing.get("cachedInput")
+    cached_tokens = min(max(0, cached_tokens), prompt_tokens) if cached_rates else 0
+    return (
+        range_cost_usd(prompt_tokens - cached_tokens, pricing["input"])
+        + (range_cost_usd(cached_tokens, cached_rates) if cached_rates else 0.0)
+        + range_cost_usd(completion_tokens, pricing["output"])
     )
 
 

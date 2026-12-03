@@ -77,23 +77,6 @@ def test_automatic_mode_skips_when_planner_says_no(monkeypatch):
     assert result["metadata"]["huawei_web_search"]["reason"] == "stable_knowledge"
 
 
-def test_internal_request_bypasses_web_search(monkeypatch):
-    async def fail_plan(**kwargs):
-        raise AssertionError("planner should not run")
-
-    monkeypatch.setattr(web_search, "_plan_search", fail_plan)
-    data = {
-        "metadata": {"huawei_web_search_internal": True},
-        "model": "glm-5.1",
-        "messages": [{"role": "user", "content": "[SEARCH] latest news"}],
-    }
-
-    result = run(apply_web_search(data, team_metadata=None, key_metadata=config()))
-
-    assert result is data
-    assert result["messages"][0]["content"] == "[SEARCH] latest news"
-
-
 def test_key_config_overrides_team_config():
     effective = effective_web_search_config(
         config(search_tool_name="team-search"),
@@ -127,8 +110,7 @@ def test_no_results_raise_web_search_error(monkeypatch):
 
 
 def test_web_search_requires_internal_key_when_user_key_is_unavailable(monkeypatch):
-    monkeypatch.delenv("HUAWEI_WEB_SEARCH_INTERNAL_KEY", raising=False)
-    monkeypatch.delenv("LITELLM_MASTER_KEY", raising=False)
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-test-master")
     with pytest.raises(WebSearchError, match="web_search_internal_key_missing"):
         run(
             apply_web_search(

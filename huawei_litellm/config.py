@@ -22,6 +22,11 @@ def model_entries(catalog: dict[str, Any]) -> list[dict[str, Any]]:
             "input_cost_per_token": usd_per_million_to_token(float(input_price)),
             "output_cost_per_token": usd_per_million_to_token(float(output_price)),
         }
+        cached_input = model["pricing"].get("cachedInput")
+        if cached_input:
+            cost_per_token["cache_read_input_token_cost"] = usd_per_million_to_token(
+                float(cached_input[0]["tokenPriceUsdPerMillion"])
+            )
         tiered = len(model["pricing"]["input"]) > 1 or len(model["pricing"]["output"]) > 1
 
         supports_vision = "image" in (model.get("modalities") or {}).get("input", [])
@@ -84,6 +89,7 @@ def render_litellm_config(
             "master_key": f"os.environ/{master_key_env}",
             "database_url": "os.environ/DATABASE_URL",
             "trusted_proxy_ranges": proxy_ranges,
+            "disable_pre_routing_error_logs": True,
         },
     }
 

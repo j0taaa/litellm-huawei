@@ -25,6 +25,7 @@ services:
         VITE_LITELLM_UI_URL: https://demo-litellm.hwctools.site/ui/
     environment:
       LITELLM_BASE_URL: http://demo-litellm-internal:4000
+      UI_SECURE_COOKIES: "true"
     labels:
       - traefik.enable=true
       - traefik.docker.network=home_web

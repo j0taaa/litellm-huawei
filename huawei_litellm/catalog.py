@@ -56,6 +56,18 @@ def validate_catalog(catalog: dict[str, Any]) -> None:
         pricing = _require_dict(model, "pricing", f"models[{index}]")
         _validate_ranges(pricing.get("input"), f"{model_id}.pricing.input")
         _validate_ranges(pricing.get("output"), f"{model_id}.pricing.output")
+        if "cachedInput" in pricing:
+            _validate_ranges(pricing["cachedInput"], f"{model_id}.pricing.cachedInput")
+        if "offPeak" in pricing:
+            label = f"{model_id}.pricing.offPeak"
+            off_peak = _require_dict(pricing, "offPeak", f"{model_id}.pricing")
+            for field in ("input", "output", "cachedInput"):
+                _validate_ranges(off_peak.get(field), f"{label}.{field}")
+            start, end, offset = (off_peak.get(field) for field in ("startHour", "endHour", "utcOffsetHours"))
+            if type(start) is not int or type(end) is not int or not (0 <= start <= 23 and 0 <= end <= 23) or start == end:
+                raise ValueError(f"{label} must have distinct hours in the range 0–23")
+            if type(offset) is not int or not (-23 <= offset <= 23):
+                raise ValueError(f"{label}.utcOffsetHours must be an integer in the range -23–23")
 
         limits = _require_dict(model, "limits", f"models[{index}]")
         for key in ("contextWindowTokens", "maxInputTokens", "maxOutputTokens"):

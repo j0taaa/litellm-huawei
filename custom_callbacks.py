@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import hmac
 import json
+import logging
 import os
 import sys
 import uuid
-import hashlib
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from secrets import token_bytes
 from typing import Any
 
 from fastapi import HTTPException
@@ -15,13 +19,18 @@ from litellm.integrations.custom_logger import CustomLogger
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from huawei_proxy_transport import authenticated_bearer, is_internal_helper
 from huawei_litellm.pricing import find_model, model_cost_usd
 from huawei_litellm.image_support import DEFAULT_EXTRACTION_PROMPT, ImageSupportConfig, ImageSupportError, apply_image_support, image_support_config_from_row
-from huawei_litellm.prompt_policies import PromptPolicyBlocked, apply_prompt_policies
+from huawei_litellm.prompt_policies import PromptPolicyBlocked, apply_prompt_policies, apply_helper_text_policies
 from huawei_litellm.prompt_skills import apply_prompt_skills
 from huawei_litellm.time_access import is_time_access_allowed, time_access_from_metadata
 from huawei_litellm.token_budget import estimate_request_tokens, parse_duration, token_budget_from_metadata
 from huawei_litellm.web_search import WebSearchError, apply_web_search
+
+
+logger = logging.getLogger(__name__)
+_RESERVATION_SECRET = token_bytes(32)
 
 
 class HuaweiMaaSCostLogger(CustomLogger):
@@ -30,17 +39,16 @@ class HuaweiMaaSCostLogger(CustomLogger):
         self._catalog: dict[str, Any] | None = None
         self._mtime_ns: int | None = None
         self._pool = None
-        self._schema_ready = False
+        self._pool_lock = asyncio.Lock()
         self.default_completion_reserve = int(os.environ.get("HUAWEI_TOKEN_BUDGET_DEFAULT_COMPLETION_RESERVE", "4096"))
         self.reservation_ttl_seconds = int(os.environ.get("HUAWEI_TOKEN_BUDGET_RESERVATION_TTL_SECONDS", "3600"))
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data: dict, call_type: str):
-        parent_context = _internal_parent_context(data)
-        auth_metadata = parent_context.get("key_metadata") if parent_context else _auth_metadata(user_api_key_dict)
-        team_id = parent_context.get("team_id") if parent_context else _team_identifier(user_api_key_dict)
-        team_metadata = parent_context.get("team_metadata") if parent_context else await self._team_metadata(team_id)
-        request_api_key = _request_api_key(user_api_key_dict)
-        key_id = parent_context.get("key_id") if parent_context else _key_identifier(user_api_key_dict)
+        _strip_reserved_metadata(data)
+        auth_metadata = _auth_metadata(user_api_key_dict)
+        team_id = _team_identifier(user_api_key_dict)
+        team_metadata = await self._team_metadata(team_id)
+        key_id = _key_identifier(user_api_key_dict)
         try:
             team_time_access = time_access_from_metadata(team_metadata)
             key_time_access = time_access_from_metadata(auth_metadata)
@@ -56,45 +64,10 @@ class HuaweiMaaSCostLogger(CustomLogger):
                     detail={"error": "time_access_denied", "source": source, "timezone": time_access.timezone},
                 )
 
-        image_support_metadata = _image_support_metadata(team_metadata, auth_metadata)
-        if image_support_metadata:
+        if not is_internal_helper():
             try:
-                data = await apply_image_support(
-                    data,
-                    config=_image_support_config_for_metadata(await self._image_support_config(), image_support_metadata),
-                    supports_vision=await self._model_supports_vision(_request_model_id(data)),
-                    api_key=request_api_key,
-                    parent_key_id=key_id,
-                    parent_team_id=team_id,
-                    key_metadata=auth_metadata,
-                    team_metadata=team_metadata,
-                )
-            except ImageSupportError as exc:
-                raise HTTPException(
-                    status_code=502 if str(exc).startswith("image_extraction_failed") else 400,
-                    detail={"error": str(exc)},
-                ) from exc
-
-        try:
-            data = await apply_web_search(
-                data,
-                team_metadata=team_metadata,
-                key_metadata=auth_metadata,
-                api_key=request_api_key,
-                parent_key_id=key_id,
-                parent_team_id=team_id,
-            )
-        except WebSearchError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail={"error": "web_search_failed", "message": str(exc)},
-            ) from exc
-
-        if not _is_internal_helper_request(data):
-            data = apply_prompt_skills(data, auth_metadata)
-
-            try:
-                policy_result = apply_prompt_policies(data, auth_metadata)
+                data = apply_prompt_policies(data, auth_metadata).data
+                data = await self._augment_request(data, team_metadata, auth_metadata, user_api_key_dict)
             except PromptPolicyBlocked as exc:
                 raise HTTPException(
                     status_code=403,
@@ -105,7 +78,7 @@ class HuaweiMaaSCostLogger(CustomLogger):
                     status_code=403,
                     detail={"error": "prompt_policy_invalid_config", "message": str(exc)},
                 ) from exc
-            data = policy_result.data
+            data = apply_prompt_skills(data, auth_metadata)
 
         team_budget = token_budget_from_metadata(team_metadata)
         key_budget = token_budget_from_metadata(auth_metadata)
@@ -138,6 +111,8 @@ class HuaweiMaaSCostLogger(CustomLogger):
                     "source": source,
                     "estimated_tokens": estimated_tokens,
                 }
+                reservation["signature"] = _reservation_signature(reservation)
+                reservations.append(reservation)
                 await self._reserve_tokens(
                     key_id=budget_key,
                     reservation_id=reservation["reservation_id"],
@@ -145,26 +120,75 @@ class HuaweiMaaSCostLogger(CustomLogger):
                     max_tokens=budget.max_tokens,
                     reset_duration=budget.reset_duration,
                 )
-                reservations.append(reservation)
-        except HTTPException:
-            for reservation in reservations:
-                await self._release_reservation(reservation)
+        except BaseException as exc:
+            # A database exception or cancellation can occur after an insert commits.
+            # A rejected quota check has already rolled back the current reservation.
+            if isinstance(exc, HTTPException):
+                reservations.pop()
+            await self._settle_reservations(reservations)
             raise
 
-        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        bucket = "litellm_metadata" if isinstance(data.get("litellm_metadata"), dict) else "metadata"
+        metadata = data.get(bucket) if isinstance(data.get(bucket), dict) else {}
         metadata["huawei_token_budget_reservations"] = reservations
         if len(reservations) == 1:
             metadata["huawei_token_budget_reservation"] = reservations[0]
-        data["metadata"] = metadata
+        data[bucket] = metadata
         return data
+
+    async def _augment_request(self, data, team_metadata, auth_metadata, auth):
+        request_api_key = _request_api_key(auth)
+
+        def inspect_text(value):
+            return apply_helper_text_policies(value, auth_metadata)
+
+        image_support_metadata = _image_support_metadata(team_metadata, auth_metadata)
+        if image_support_metadata:
+            try:
+                data = await apply_image_support(
+                    data,
+                    config=_image_support_config_for_metadata(await self._image_support_config(), image_support_metadata),
+                    supports_vision=await self._model_supports_vision(_request_model_id(data)),
+                    api_key=request_api_key,
+                    inspect_text=inspect_text,
+                )
+            except ImageSupportError as exc:
+                raise HTTPException(
+                    status_code=exc.status_code or (502 if str(exc).startswith("image_extraction_failed") else 400),
+                    detail={"error": str(exc)},
+                ) from exc
+
+        try:
+            return await apply_web_search(
+                data,
+                team_metadata=team_metadata,
+                key_metadata=auth_metadata,
+                api_key=request_api_key,
+                inspect_text=inspect_text,
+            )
+        except WebSearchError as exc:
+            raise HTTPException(
+                status_code=exc.status_code or 502,
+                detail={"error": "web_search_failed", "message": str(exc)},
+            ) from exc
+
+    async def _settle_reservations(self, reservations, *, actual_tokens=0):
+        # Try every reservation even when settling one fails.
+        results = await asyncio.gather(
+            *(self._reconcile_reservation(reservation, actual_tokens=actual_tokens) if actual_tokens
+              else self._release_reservation(reservation) for reservation in reservations),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.error("Huawei token reservation settlement failed (%s); stale cleanup will retry", type(result).__name__)
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         usage = _usage(response_obj)
-        reservations = _reservations_from_kwargs(kwargs)
+        reservations = _trusted_reservations(kwargs)
         if reservations:
             actual_tokens = _actual_total_tokens(usage) if usage else 0
-            for reservation in reservations:
-                await self._reconcile_reservation(reservation, actual_tokens=max(1, actual_tokens))
+            await self._settle_reservations(reservations, actual_tokens=max(1, actual_tokens))
 
         if not usage:
             return
@@ -173,7 +197,7 @@ class HuaweiMaaSCostLogger(CustomLogger):
         if not model_id:
             return
 
-        cost = self._set_huawei_response_cost(model_id, response_obj, usage)
+        cost = self._set_huawei_response_cost(model_id, response_obj, usage, at=_request_started_at(kwargs) or start_time)
         if cost is None:
             return
 
@@ -188,21 +212,21 @@ class HuaweiMaaSCostLogger(CustomLogger):
             flush=True,
         )
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
-        for reservation in _reservations_from_kwargs(kwargs):
-            await self._release_reservation(reservation)
+    async def async_post_call_failure_hook(self, request_data, original_exception, user_api_key_dict, traceback_str=None):
+        # Settle on terminal proxy failure. A failed deployment may still be retried by the router.
+        await self._settle_reservations(_trusted_reservations(request_data))
 
     async def async_post_call_success_deployment_hook(self, request_data: dict, response, call_type):
         # Price the deployment response before LiteLLM builds its spend log payload.
         model_id = _configured_model(request_data) or _request_model_id(request_data)
         if model_id and hasattr(response, "_hidden_params"):
-            self._set_huawei_response_cost(model_id, response)
+            self._set_huawei_response_cost(model_id, response, at=_request_started_at(request_data))
         return response
 
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict, response):
         model_id = _request_model_id(data)
         if model_id:
-            self._set_huawei_response_cost(model_id, response)
+            self._set_huawei_response_cost(model_id, response, at=_request_started_at(data))
         return response
 
     def _load_catalog(self) -> dict[str, Any]:
@@ -223,7 +247,8 @@ class HuaweiMaaSCostLogger(CustomLogger):
         value = limits.get("maxOutputTokens") if isinstance(limits, dict) else None
         return value if isinstance(value, int) else None
 
-    def _set_huawei_response_cost(self, model_id: str, response_obj, usage: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    def _set_huawei_response_cost(self, model_id: str, response_obj, usage: dict[str, Any] | None = None,
+                                  *, at: datetime | None = None) -> dict[str, Any] | None:
         usage = usage or _usage(response_obj)
         if not usage:
             return None
@@ -234,7 +259,11 @@ class HuaweiMaaSCostLogger(CustomLogger):
 
         prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
         completion_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-        exact_cost = model_cost_usd(model, prompt_tokens, completion_tokens)
+        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+        cached_tokens = details.get("cached_tokens", 0) if isinstance(details, dict) else 0
+        exact_cost = model_cost_usd(
+            model, prompt_tokens, completion_tokens, cached_tokens=int(cached_tokens or 0), at=at,
+        )
 
         hidden_params = getattr(response_obj, "_hidden_params", None) or {}
         if not isinstance(hidden_params, dict):
@@ -263,24 +292,30 @@ class HuaweiMaaSCostLogger(CustomLogger):
         pool = await self._db_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
-                await self._cleanup_stale_reservations(conn, key_id)
                 now = datetime.now(timezone.utc)
+                window_start, window_end = _window_bounds(now, reset_duration)
+                await conn.execute(
+                    """
+                    INSERT INTO huawei_token_budget_windows
+                      (key_id, window_start, window_end, reset_duration, max_tokens)
+                    VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT (key_id) DO NOTHING
+                    """,
+                    key_id, window_start, window_end, reset_duration, max_tokens,
+                )
                 row = await conn.fetchrow(
                     "SELECT * FROM huawei_token_budget_windows WHERE key_id = $1 FOR UPDATE",
                     key_id,
                 )
-                window_start, window_end = _window_bounds(now, reset_duration)
-                used_tokens = 0
-                reserved_tokens = 0
-                if row:
-                    used_tokens = int(row["used_tokens"] or 0)
-                    reserved_tokens = int(row["reserved_tokens"] or 0)
-                    if _window_expired(row["window_end"], now) or row["reset_duration"] != reset_duration:
-                        used_tokens = 0
-                        reserved_tokens = 0
-                    else:
-                        window_start = row["window_start"]
-                        window_end = row["window_end"]
+                now = datetime.now(timezone.utc)
+                if _window_expired(row["window_end"], now) or row["reset_duration"] != reset_duration:
+                    window_start, window_end = _window_bounds(now, reset_duration)
+                    used_tokens = reserved_tokens = 0
+                    await conn.execute("DELETE FROM huawei_token_budget_reservations WHERE key_id = $1", key_id)
+                else:
+                    window_start, window_end = row["window_start"], row["window_end"]
+                    used_tokens = row["used_tokens"]
+                    reserved_tokens = max(0, row["reserved_tokens"] - await self._cleanup_stale_reservations(conn, key_id))
 
                 if used_tokens + reserved_tokens + estimated_tokens > max_tokens:
                     raise HTTPException(
@@ -296,17 +331,10 @@ class HuaweiMaaSCostLogger(CustomLogger):
 
                 await conn.execute(
                     """
-                    INSERT INTO huawei_token_budget_windows
-                      (key_id, window_start, window_end, reset_duration, max_tokens, used_tokens, reserved_tokens, updated_at)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-                    ON CONFLICT (key_id) DO UPDATE SET
-                      window_start = EXCLUDED.window_start,
-                      window_end = EXCLUDED.window_end,
-                      reset_duration = EXCLUDED.reset_duration,
-                      max_tokens = EXCLUDED.max_tokens,
-                      used_tokens = EXCLUDED.used_tokens,
-                      reserved_tokens = EXCLUDED.reserved_tokens,
-                      updated_at = now()
+                    UPDATE huawei_token_budget_windows SET
+                      window_start = $2, window_end = $3, reset_duration = $4, max_tokens = $5,
+                      used_tokens = $6, reserved_tokens = $7, updated_at = now()
+                    WHERE key_id = $1
                     """,
                     key_id,
                     window_start,
@@ -330,76 +358,45 @@ class HuaweiMaaSCostLogger(CustomLogger):
         pool = await self._db_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
-                row = await conn.fetchrow(
-                    "SELECT * FROM huawei_token_budget_reservations WHERE reservation_id = $1 FOR UPDATE",
-                    reservation["reservation_id"],
+                # All operations lock the window before touching its reservations.
+                await conn.fetchval(
+                    "SELECT key_id FROM huawei_token_budget_windows WHERE key_id = $1 FOR UPDATE",
+                    reservation["key_id"],
                 )
-                if not row:
-                    return
-                await conn.execute(
+                estimate = await conn.fetchval(
                     """
-                    UPDATE huawei_token_budget_windows
-                    SET used_tokens = used_tokens + $2,
-                        reserved_tokens = GREATEST(0, reserved_tokens - $3),
-                        updated_at = now()
-                    WHERE key_id = $1
+                    DELETE FROM huawei_token_budget_reservations
+                    WHERE reservation_id = $1 AND key_id = $2 RETURNING estimated_tokens
                     """,
-                    row["key_id"],
-                    actual_tokens,
-                    int(row["estimated_tokens"] or 0),
+                    reservation["reservation_id"], reservation["key_id"],
                 )
-                await conn.execute(
-                    "DELETE FROM huawei_token_budget_reservations WHERE reservation_id = $1",
-                    reservation["reservation_id"],
-                )
+                if estimate is not None:
+                    await conn.execute(
+                        """
+                        UPDATE huawei_token_budget_windows
+                        SET used_tokens = used_tokens + $2,
+                            reserved_tokens = GREATEST(0, reserved_tokens - $3),
+                            updated_at = now()
+                        WHERE key_id = $1
+                        """,
+                        reservation["key_id"], actual_tokens, estimate,
+                    )
 
     async def _release_reservation(self, reservation: dict[str, Any]) -> None:
-        pool = await self._db_pool()
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                row = await conn.fetchrow(
-                    "SELECT * FROM huawei_token_budget_reservations WHERE reservation_id = $1 FOR UPDATE",
-                    reservation["reservation_id"],
-                )
-                if not row:
-                    return
-                await conn.execute(
-                    """
-                    UPDATE huawei_token_budget_windows
-                    SET reserved_tokens = GREATEST(0, reserved_tokens - $2),
-                        updated_at = now()
-                    WHERE key_id = $1
-                    """,
-                    row["key_id"],
-                    int(row["estimated_tokens"] or 0),
-                )
-                await conn.execute(
-                    "DELETE FROM huawei_token_budget_reservations WHERE reservation_id = $1",
-                    reservation["reservation_id"],
-                )
+        await self._reconcile_reservation(reservation, actual_tokens=0)
 
-    async def _cleanup_stale_reservations(self, conn, key_id: str) -> None:
-        rows = await conn.fetch(
+    async def _cleanup_stale_reservations(self, conn, key_id: str) -> int:
+        return await conn.fetchval(
             """
-            DELETE FROM huawei_token_budget_reservations
-            WHERE key_id = $1 AND created_at < now() - ($2::text || ' seconds')::interval
-            RETURNING estimated_tokens
-            """,
-            key_id,
-            str(self.reservation_ttl_seconds),
-        )
-        stale_tokens = sum(int(row["estimated_tokens"] or 0) for row in rows)
-        if stale_tokens:
-            await conn.execute(
-                """
-                UPDATE huawei_token_budget_windows
-                SET reserved_tokens = GREATEST(0, reserved_tokens - $2),
-                    updated_at = now()
-                WHERE key_id = $1
-                """,
-                key_id,
-                stale_tokens,
+            WITH stale AS (
+                DELETE FROM huawei_token_budget_reservations
+                WHERE key_id = $1 AND created_at < now() - $2::interval
+                RETURNING estimated_tokens
             )
+            SELECT COALESCE(sum(estimated_tokens), 0)::bigint FROM stale
+            """,
+            key_id, timedelta(seconds=self.reservation_ttl_seconds),
+        )
 
     async def _team_metadata(self, team_id: str | None) -> dict[str, Any] | None:
         if not team_id:
@@ -409,8 +406,7 @@ class HuaweiMaaSCostLogger(CustomLogger):
             row = await conn.fetchrow('SELECT metadata FROM "LiteLLM_TeamTable" WHERE team_id = $1', team_id)
         if not row:
             return None
-        metadata = row["metadata"]
-        return metadata if isinstance(metadata, dict) else None
+        return _json_object(row["metadata"])
 
     async def _image_support_config(self):
         pool = await self._db_pool()
@@ -426,8 +422,8 @@ class HuaweiMaaSCostLogger(CustomLogger):
             row = await conn.fetchrow('SELECT model_info FROM "LiteLLM_ProxyModelTable" WHERE model_name = $1', model_id)
         if not row:
             return False
-        model_info = row["model_info"]
-        if not isinstance(model_info, dict):
+        model_info = _json_object(row["model_info"])
+        if model_info is None:
             return False
         huawei_maas = model_info.get("huawei_maas")
         if isinstance(huawei_maas, dict) and isinstance(huawei_maas.get("supports_vision"), bool):
@@ -435,60 +431,80 @@ class HuaweiMaaSCostLogger(CustomLogger):
         return bool(model_info.get("supports_vision"))
 
     async def _db_pool(self):
-        if self._pool is None:
-            import asyncpg
+        if self._pool is not None:
+            return self._pool
 
-            database_url = os.environ.get("DATABASE_URL")
-            if not database_url:
-                raise HTTPException(status_code=500, detail={"error": "token_budget_database_url_missing"})
-            self._pool = await asyncpg.create_pool(_asyncpg_database_url(database_url), min_size=1, max_size=4)
-        if not self._schema_ready:
-            async with self._pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS huawei_token_budget_windows (
-                      key_id TEXT PRIMARY KEY,
-                      window_start TIMESTAMPTZ NOT NULL,
-                      window_end TIMESTAMPTZ NULL,
-                      reset_duration TEXT NULL,
-                      max_tokens BIGINT NOT NULL,
-                      used_tokens BIGINT NOT NULL DEFAULT 0,
-                      reserved_tokens BIGINT NOT NULL DEFAULT 0,
-                      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                    )
-                    """
+        async with self._pool_lock:
+            if self._pool is None:
+                import asyncpg
+
+                database_url = os.environ.get("DATABASE_URL")
+                if not database_url:
+                    raise HTTPException(status_code=500, detail={"error": "token_budget_database_url_missing"})
+                pool = await asyncpg.create_pool(
+                    _asyncpg_database_url(database_url), init=_init_db_connection, min_size=1, max_size=4,
                 )
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS huawei_token_budget_reservations (
-                      reservation_id TEXT PRIMARY KEY,
-                      key_id TEXT NOT NULL REFERENCES huawei_token_budget_windows(key_id) ON DELETE CASCADE,
-                      estimated_tokens BIGINT NOT NULL,
-                      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                    )
-                    """
-                )
-                await conn.execute(
-                    """
-                    CREATE INDEX IF NOT EXISTS huawei_token_budget_reservations_key_created_idx
-                    ON huawei_token_budget_reservations (key_id, created_at)
-                    """
-                )
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS image_support_settings (
-                      id TEXT PRIMARY KEY,
-                      enabled BOOLEAN NOT NULL DEFAULT FALSE,
-                      openrouter_api_key TEXT NOT NULL DEFAULT '',
-                      vision_model TEXT NOT NULL DEFAULT 'gpt-4o-mini',
-                      extraction_prompt TEXT NOT NULL DEFAULT '',
-                      max_tokens INTEGER NOT NULL DEFAULT 1200,
-                      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                    )
-                    """
-                )
-            self._schema_ready = True
+                try:
+                    await self._prepare_db_schema(pool)
+                except BaseException:
+                    await pool.close()
+                    raise
+                self._pool = pool
         return self._pool
+
+    async def _prepare_db_schema(self, pool):
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(5217671095990923)")
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS huawei_token_budget_windows (
+                  key_id TEXT PRIMARY KEY,
+                  window_start TIMESTAMPTZ NOT NULL,
+                  window_end TIMESTAMPTZ NULL,
+                  reset_duration TEXT NULL,
+                  max_tokens BIGINT NOT NULL,
+                  used_tokens BIGINT NOT NULL DEFAULT 0,
+                  reserved_tokens BIGINT NOT NULL DEFAULT 0,
+                  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS huawei_token_budget_reservations (
+                  reservation_id TEXT PRIMARY KEY,
+                  key_id TEXT NOT NULL REFERENCES huawei_token_budget_windows(key_id) ON DELETE CASCADE,
+                  estimated_tokens BIGINT NOT NULL,
+                  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS huawei_token_budget_reservations_key_created_idx
+                ON huawei_token_budget_reservations (key_id, created_at)
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS image_support_settings (
+                  id TEXT PRIMARY KEY,
+                  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                  openrouter_api_key TEXT NOT NULL DEFAULT '',
+                  vision_model TEXT NOT NULL DEFAULT 'gpt-4o-mini',
+                  extraction_prompt TEXT NOT NULL DEFAULT '',
+                  max_tokens INTEGER NOT NULL DEFAULT 1200,
+                  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """
+            )
+
+
+def _request_started_at(data: dict[str, Any]) -> datetime | None:
+    params = data.get("litellm_params", data)
+    request = params.get("proxy_server_request") or data.get("proxy_server_request")
+    arrival = request.get("arrival_time") if isinstance(request, dict) else None
+    return datetime.fromtimestamp(arrival, tz=timezone.utc) if isinstance(arrival, (int, float)) else None
 
 
 def _configured_model(kwargs: dict[str, Any]) -> str | None:
@@ -579,16 +595,12 @@ def _key_identifier(user_api_key_dict: Any) -> str | None:
 
 
 def _request_api_key(user_api_key_dict: Any) -> str | None:
-    for field in ("api_key", "key"):
-        value = _auth_value(user_api_key_dict, field)
-        if _is_usable_api_key(value):
-            return value
-    token = _auth_value(user_api_key_dict, "token")
-    return token if _is_usable_api_key(token) else None
-
-
-def _is_usable_api_key(value: Any) -> bool:
-    return isinstance(value, str) and value.startswith("sk-") and "..." not in value
+    for field in ("api_key", "token"):
+        identity = _auth_value(user_api_key_dict, field)
+        credential = authenticated_bearer(identity)
+        if credential:
+            return credential
+    return None
 
 
 def _team_identifier(user_api_key_dict: Any) -> str | None:
@@ -606,32 +618,47 @@ def _auth_value(user_api_key_dict: Any, field: str) -> Any:
     return None
 
 
-def _is_internal_helper_request(data: dict[str, Any]) -> bool:
-    metadata = data.get("metadata")
-    return isinstance(metadata, dict) and (
-        metadata.get("huawei_web_search_internal") is True
-        or metadata.get("huawei_image_extraction_internal") is True
-    )
+def _strip_reserved_metadata(data: dict) -> None:
+    def clean(bucket):
+        if not isinstance(bucket, dict):
+            return
+        for key in list(bucket):
+            if isinstance(key, str) and key.lower().startswith("huawei_"):
+                del bucket[key]
+        spend_metadata = bucket.get("spend_logs_metadata")
+        if isinstance(spend_metadata, dict):
+            clean(spend_metadata)
+
+    request = data.get("proxy_server_request")
+    snapshot = request.get("body") if isinstance(request, dict) else None
+    for container in (data, snapshot):
+        if isinstance(container, dict):
+            for field in ("metadata", "litellm_metadata"):
+                clean(container.get(field))
 
 
-def _internal_parent_context(data: dict[str, Any]) -> dict[str, Any] | None:
-    metadata = data.get("metadata")
-    if not isinstance(metadata, dict) or not _is_internal_helper_request(data):
-        return None
-    context: dict[str, Any] = {}
-    if isinstance(metadata.get("huawei_parent_key_id"), str):
-        context["key_id"] = metadata["huawei_parent_key_id"]
-    if isinstance(metadata.get("huawei_parent_team_id"), str):
-        context["team_id"] = metadata["huawei_parent_team_id"]
-    if isinstance(metadata.get("huawei_parent_key_metadata"), dict):
-        context["key_metadata"] = metadata["huawei_parent_key_metadata"]
-    if isinstance(metadata.get("huawei_parent_team_metadata"), dict):
-        context["team_metadata"] = metadata["huawei_parent_team_metadata"]
-    return context
+def _reservation_signature(reservation: dict) -> str:
+    value = json.dumps([reservation["reservation_id"], reservation["key_id"], reservation["estimated_tokens"]])
+    return hmac.new(_RESERVATION_SECRET, value.encode(), "sha256").hexdigest()
+
+
+def _trusted_reservations(kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        reservation for reservation in _reservations_from_kwargs(kwargs)
+        if "signature" in reservation and hmac.compare_digest(reservation["signature"], _reservation_signature(reservation))
+    ]
 
 
 def _reservations_from_kwargs(kwargs: dict[str, Any]) -> list[dict[str, Any]]:
-    metadata = kwargs.get("litellm_params", {}).get("metadata", {})
+    for data in (kwargs, kwargs.get("litellm_params", {})):
+        for bucket in ("metadata", "litellm_metadata"):
+            parsed = _parse_reservations(data.get(bucket))
+            if parsed:
+                return parsed
+    return []
+
+
+def _parse_reservations(metadata) -> list[dict[str, Any]]:
     if not isinstance(metadata, dict):
         return []
     reservations = metadata.get("huawei_token_budget_reservations")
@@ -652,7 +679,9 @@ def _reservation_from_value(reservation: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(estimated_tokens, int):
         return None
+    signature = reservation.get("signature")
     return {
+        **({"signature": signature} if isinstance(signature, str) and signature.isascii() else {}),
         "reservation_id": reservation_id,
         "key_id": key_id,
         "source": reservation.get("source") if isinstance(reservation.get("source"), str) else "key",
@@ -675,9 +704,30 @@ def _window_expired(window_end: datetime | None, now: datetime) -> bool:
 
 def _asyncpg_database_url(database_url: str) -> str:
     split = urlsplit(database_url)
-    ignored = {"connection_limit", "pool_timeout", "pgbouncer"}
-    query = urlencode([(key, value) for key, value in parse_qsl(split.query, keep_blank_values=True) if key not in ignored])
+    supported = {
+        "host", "port", "dbname", "database", "user", "password", "passfile",
+        "sslmode", "sslcert", "sslkey", "sslrootcert", "sslcrl", "sslpassword", "sslnegotiation",
+        "ssl_min_protocol_version", "ssl_max_protocol_version", "target_session_attrs", "krbsrvname", "gsslib",
+        "application_name", "options",
+        "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout",
+    }
+    query = urlencode([(key, value) for key, value in parse_qsl(split.query, keep_blank_values=True) if key in supported])
     return urlunsplit((split.scheme, split.netloc, split.path, query, split.fragment))
+
+
+
+async def _init_db_connection(connection) -> None:
+    for type_name in ("json", "jsonb"):
+        await connection.set_type_codec(type_name, schema="pg_catalog", encoder=json.dumps, decoder=json.loads)
+
+
+def _json_object(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    return value if isinstance(value, dict) else None
 
 
 proxy_handler_instance = HuaweiMaaSCostLogger()

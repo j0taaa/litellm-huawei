@@ -49,6 +49,7 @@ def logger_with_team(monkeypatch, team_metadata):
         return False
 
     monkeypatch.setattr(logger, "_team_metadata", team_metadata_lookup)
+    monkeypatch.setattr(custom_callbacks, "_request_api_key", lambda auth: auth.get("api_key"))
     monkeypatch.setattr(logger, "_model_max_output_tokens", lambda model_id: 64)
     monkeypatch.setattr(logger, "_image_support_config", image_support_config)
     monkeypatch.setattr(logger, "_model_supports_vision", model_supports_vision)

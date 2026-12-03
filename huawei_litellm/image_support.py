@@ -6,7 +6,9 @@ import os
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
+
+from huawei_proxy_transport import open_helper_request
 
 
 @dataclass(frozen=True)
@@ -31,13 +33,8 @@ async def apply_image_support(
     supports_vision: bool,
     base_url: str | None = None,
     api_key: str | None = None,
-    parent_key_id: str | None = None,
-    parent_team_id: str | None = None,
-    key_metadata: dict[str, Any] | None = None,
-    team_metadata: dict[str, Any] | None = None,
+    inspect_text: Callable[[str], str] = str,
 ) -> dict[str, Any]:
-    if _is_internal_request(data):
-        return data
     image_parts = _image_parts(data)
     if not image_parts:
         return data
@@ -45,23 +42,18 @@ async def apply_image_support(
         return data
     if config is None or not config.enabled:
         raise ImageSupportError("image_support_not_configured")
-    helper_api_key = api_key or _internal_api_key()
-    if not helper_api_key:
+    if not api_key:
         raise ImageSupportError("image_support_internal_key_missing")
-    helper_metadata = _helper_metadata(
-        parent_key_id=parent_key_id,
-        parent_team_id=parent_team_id,
-        key_metadata=key_metadata,
-        team_metadata=team_metadata,
-    )
 
-    extracted = await _extract_image_text(data, image_parts, config, base_url=base_url or _internal_base_url(), api_key=helper_api_key, metadata=helper_metadata)
-    _remove_images_and_append_analysis(data, extracted, config.vision_model)
+    extracted = await _extract_image_text(data, image_parts, config, base_url=base_url or _internal_base_url(), api_key=api_key)
+    _remove_images_and_append_analysis(data, inspect_text(extracted), config.vision_model)
     return data
 
 
 class ImageSupportError(Exception):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def image_support_config_from_row(row: Any) -> ImageSupportConfig | None:
@@ -81,7 +73,7 @@ def image_support_config_from_row(row: Any) -> ImageSupportConfig | None:
     )
 
 
-async def _extract_image_text(data: dict[str, Any], image_parts: list[dict[str, Any]], config: ImageSupportConfig, *, base_url: str, api_key: str, metadata: dict[str, Any] | None = None) -> str:
+async def _extract_image_text(data: dict[str, Any], image_parts: list[dict[str, Any]], config: ImageSupportConfig, *, base_url: str, api_key: str) -> str:
     user_text = "\n\n".join(_user_text_values(data)) or "Analyze the attached image."
     content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
     content.extend(json.loads(json.dumps(part)) for part in image_parts)
@@ -92,7 +84,6 @@ async def _extract_image_text(data: dict[str, Any], image_parts: list[dict[str, 
             {"role": "user", "content": content},
         ],
         "max_tokens": config.max_tokens,
-        "metadata": metadata or {"huawei_image_extraction_internal": True},
     }
     response = await asyncio.to_thread(_litellm_request, f"{base_url}/chat/completions", api_key, payload)
     extracted = _choice_text(response)
@@ -112,45 +103,18 @@ def _litellm_request(url: str, api_key: str, payload: dict[str, Any]) -> dict[st
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with open_helper_request(request, timeout=60) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise ImageSupportError(f"image_extraction_failed:{exc.code}:{body[:500]}") from exc
-    except (OSError, json.JSONDecodeError) as exc:
+        status_code = exc.code if exc.code in {403, 429} else None
+        exc.close()
+        raise ImageSupportError(f"image_extraction_failed:{exc.code}", status_code=status_code) from exc
+    except (OSError, ValueError) as exc:
         raise ImageSupportError(f"image_extraction_failed:{exc}") from exc
 
 
 def _internal_base_url() -> str:
-    return os.environ.get("HUAWEI_LITELLM_INTERNAL_BASE_URL") or os.environ.get("LITELLM_PROXY_URL") or "http://127.0.0.1:4000"
-
-
-def _internal_api_key() -> str:
-    return os.environ.get("HUAWEI_IMAGE_SUPPORT_INTERNAL_KEY") or os.environ.get("LITELLM_MASTER_KEY", "")
-
-
-def _helper_metadata(
-    *,
-    parent_key_id: str | None,
-    parent_team_id: str | None,
-    key_metadata: dict[str, Any] | None,
-    team_metadata: dict[str, Any] | None,
-) -> dict[str, Any]:
-    metadata: dict[str, Any] = {
-        "huawei_image_extraction_internal": True,
-        "huawei_parent_key_id": parent_key_id,
-        "huawei_parent_team_id": parent_team_id,
-    }
-    spend_logs_metadata = {
-        "huawei_parent_key_id": parent_key_id,
-        "huawei_parent_team_id": parent_team_id,
-    }
-    metadata["spend_logs_metadata"] = {key: value for key, value in spend_logs_metadata.items() if value is not None}
-    if isinstance(key_metadata, dict):
-        metadata["huawei_parent_key_metadata"] = key_metadata
-    if isinstance(team_metadata, dict):
-        metadata["huawei_parent_team_metadata"] = team_metadata
-    return {key: value for key, value in metadata.items() if value is not None}
+    return os.environ.get("HUAWEI_LITELLM_INTERNAL_BASE_URL") or "http://127.0.0.1:4000"
 
 
 def _choice_text(response: dict[str, Any]) -> str:
@@ -209,11 +173,6 @@ def _image_parts(data: dict[str, Any]) -> list[dict[str, Any]]:
             if isinstance(part, dict) and part.get("type") == "image_url" and isinstance(part.get("image_url"), (dict, str)):
                 parts.append(part)
     return parts
-
-
-def _is_internal_request(data: dict[str, Any]) -> bool:
-    metadata = data.get("metadata")
-    return isinstance(metadata, dict) and metadata.get("huawei_image_extraction_internal") is True
 
 
 def _user_text_values(data: dict[str, Any]) -> list[str]:

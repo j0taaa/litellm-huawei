@@ -6,7 +6,9 @@ import os
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
+
+from huawei_proxy_transport import open_helper_request
 
 
 @dataclass(frozen=True)
@@ -20,7 +22,9 @@ class WebSearchConfig:
 
 
 class WebSearchError(Exception):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 async def apply_web_search(
@@ -28,13 +32,10 @@ async def apply_web_search(
     *,
     team_metadata: dict[str, Any] | None,
     key_metadata: dict[str, Any] | None,
-    parent_key_id: str | None = None,
-    parent_team_id: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
+    inspect_text: Callable[[str], str] = str,
 ) -> dict[str, Any]:
-    if _is_internal_request(data):
-        return data
 
     config = effective_web_search_config(team_metadata, key_metadata)
     if config is None:
@@ -55,35 +56,26 @@ async def apply_web_search(
             return data
         _remove_trigger(data, config.trigger)
         search_text = user_text.replace(config.trigger, " ").strip()
-    helper_api_key = api_key or _internal_api_key()
-    if not helper_api_key:
+    if not api_key:
         raise WebSearchError("web_search_internal_key_missing")
-    helper_metadata = _helper_metadata(
-        marker="huawei_web_search_internal",
-        parent_key_id=parent_key_id,
-        parent_team_id=parent_team_id,
-        key_metadata=key_metadata,
-        team_metadata=team_metadata,
-    )
 
     planner = await _plan_search(
         config=config,
         planner_model=planner_model,
-        user_text=search_text,
+        user_text=inspect_text(search_text),
         base_url=base_url or _internal_base_url(),
-        api_key=helper_api_key,
-        metadata=helper_metadata,
+        api_key=api_key,
     )
     if not planner.get("should_search"):
         _set_metadata(data, {
             "enabled": True,
             "mode": config.mode,
             "searched": False,
-            "reason": _string(planner.get("reason")) or "planner_no_search",
+            "reason": inspect_text(_string(planner.get("reason")) or "planner_no_search"),
         })
         return data
 
-    queries = _planner_queries(planner, config.max_queries)
+    queries = [inspect_text(query) for query in _planner_queries(planner, config.max_queries)]
     if not queries:
         _set_metadata(data, {"enabled": True, "mode": config.mode, "searched": False, "reason": "planner_returned_no_queries"})
         return data
@@ -94,8 +86,7 @@ async def apply_web_search(
             config=config,
             query=query,
             base_url=base_url or _internal_base_url(),
-            api_key=helper_api_key,
-            metadata=helper_metadata,
+            api_key=api_key,
         )
         results_by_query.append({"query": query, "results": _search_results(response)[: config.max_results]})
 
@@ -103,7 +94,7 @@ async def apply_web_search(
     if result_count == 0:
         raise WebSearchError("web_search_no_results")
 
-    _append_search_context(data, results_by_query)
+    _append_search_context(data, results_by_query, inspect_text)
     _set_metadata(data, {
         "enabled": True,
         "mode": config.mode,
@@ -144,7 +135,7 @@ def web_search_config_from_metadata(metadata: dict[str, Any] | None) -> WebSearc
     )
 
 
-async def _plan_search(*, config: WebSearchConfig, planner_model: str, user_text: str, base_url: str, api_key: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+async def _plan_search(*, config: WebSearchConfig, planner_model: str, user_text: str, base_url: str, api_key: str) -> dict[str, Any]:
     prompt = (
         "You decide whether a model request needs live web search before answering. "
         "Return only JSON with keys should_search, queries, reason. "
@@ -160,17 +151,15 @@ async def _plan_search(*, config: WebSearchConfig, planner_model: str, user_text
         ],
         "max_tokens": 300,
         "temperature": 0,
-        "metadata": metadata or {"huawei_web_search_internal": True},
     }
     response = await asyncio.to_thread(_json_request, f"{base_url}/chat/completions", api_key, payload)
     return _planner_json(response)
 
 
-async def _run_search(*, config: WebSearchConfig, query: str, base_url: str, api_key: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+async def _run_search(*, config: WebSearchConfig, query: str, base_url: str, api_key: str) -> dict[str, Any]:
     payload = {
         "query": query,
         "max_results": config.max_results,
-        "metadata": metadata or {"huawei_web_search_internal": True},
     }
     return await asyncio.to_thread(
         _json_request,
@@ -189,12 +178,13 @@ def _json_request(url: str, api_key: str, payload: dict[str, Any]) -> dict[str, 
     )
     try:
         timeout = float(os.environ.get("HUAWEI_WEB_SEARCH_TIMEOUT_SECONDS", "45"))
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_helper_request(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise WebSearchError(f"web_search_failed:{exc.code}:{body[:500]}") from exc
-    except (OSError, json.JSONDecodeError) as exc:
+        status_code = exc.code if exc.code in {403, 429} else None
+        exc.close()
+        raise WebSearchError(f"web_search_failed:{exc.code}", status_code=status_code) from exc
+    except (OSError, ValueError) as exc:
         raise WebSearchError(f"web_search_failed:{exc}") from exc
 
 
@@ -250,7 +240,7 @@ def _request_model_id(data: dict[str, Any]) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
-def _append_search_context(data: dict[str, Any], results_by_query: list[dict[str, Any]]) -> None:
+def _append_search_context(data: dict[str, Any], results_by_query: list[dict[str, Any]], inspect_text: Callable[[str], str]) -> None:
     lines = ["Web search context:"]
     index = 1
     for group in results_by_query:
@@ -265,7 +255,7 @@ def _append_search_context(data: dict[str, Any], results_by_query: list[dict[str
             if snippet:
                 lines.append(f"Snippet: {snippet}")
             index += 1
-    context = "\n".join(lines)
+    context = inspect_text("\n".join(lines))
     targets = _user_text_targets(data)
     if targets:
         target = targets[-1]
@@ -321,45 +311,8 @@ def _set_metadata(data: dict[str, Any], patch: dict[str, Any]) -> None:
     data["metadata"] = metadata
 
 
-def _is_internal_request(data: dict[str, Any]) -> bool:
-    metadata = data.get("metadata")
-    return isinstance(metadata, dict) and (
-        metadata.get("huawei_web_search_internal") is True
-        or metadata.get("huawei_image_extraction_internal") is True
-    )
-
-
 def _internal_base_url() -> str:
     return os.environ.get("HUAWEI_WEB_SEARCH_INTERNAL_BASE_URL", "http://127.0.0.1:4000").rstrip("/")
-
-
-def _internal_api_key() -> str:
-    return os.environ.get("HUAWEI_WEB_SEARCH_INTERNAL_KEY") or os.environ.get("LITELLM_MASTER_KEY", "")
-
-
-def _helper_metadata(
-    *,
-    marker: str,
-    parent_key_id: str | None,
-    parent_team_id: str | None,
-    key_metadata: dict[str, Any] | None,
-    team_metadata: dict[str, Any] | None,
-) -> dict[str, Any]:
-    metadata: dict[str, Any] = {
-        marker: True,
-        "huawei_parent_key_id": parent_key_id,
-        "huawei_parent_team_id": parent_team_id,
-    }
-    spend_logs_metadata = {
-        "huawei_parent_key_id": parent_key_id,
-        "huawei_parent_team_id": parent_team_id,
-    }
-    metadata["spend_logs_metadata"] = {key: value for key, value in spend_logs_metadata.items() if value is not None}
-    if isinstance(key_metadata, dict):
-        metadata["huawei_parent_key_metadata"] = key_metadata
-    if isinstance(team_metadata, dict):
-        metadata["huawei_parent_team_metadata"] = team_metadata
-    return {key: value for key, value in metadata.items() if value is not None}
 
 
 def _bounded_int(value: Any, *, default: int, minimum: int, maximum: int) -> int:

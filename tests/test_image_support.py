@@ -49,14 +49,13 @@ def test_image_extraction_runs_through_litellm_with_user_key(monkeypatch):
     assert payloads[0][0] == "http://litellm.test/chat/completions"
     assert payloads[0][1] == "sk-user-key"
     assert payloads[0][2]["model"] == "gpt-4o-mini"
-    assert payloads[0][2]["metadata"]["huawei_image_extraction_internal"] is True
+    assert "metadata" not in payloads[0][2]
     assert "Image analysis:\nA small chart with visible labels." in returned["messages"][0]["content"]
     assert returned["metadata"]["huawei_image_extraction"] == {"extracted": True, "model": "gpt-4o-mini"}
 
 
 def test_image_extraction_requires_internal_key_when_user_key_is_unavailable(monkeypatch):
-    monkeypatch.delenv("HUAWEI_IMAGE_SUPPORT_INTERNAL_KEY", raising=False)
-    monkeypatch.delenv("LITELLM_MASTER_KEY", raising=False)
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-test-master")
     data = {
         "messages": [
             {
