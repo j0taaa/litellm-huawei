@@ -2,6 +2,7 @@ __pycache__/
 .pytest_cache/
 .env
 .env*.local
+docker-compose.override.yml
 generated/*
 !generated/.gitkeep
 ui/node_modules/

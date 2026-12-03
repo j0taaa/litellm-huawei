@@ -473,6 +473,7 @@ if (config.nodeEnv === "production") {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const staticRoot = path.resolve(__dirname, "../../client");
   await app.register(fastifyStatic, { root: staticRoot });
+  app.get("/sitemap.xml", async (_request, reply) => reply.code(404).send());
   app.setNotFoundHandler(async (request, reply) => {
     if (request.raw.url?.startsWith("/api/")) return reply.code(404).send({ error: "not_found" });
     return reply.sendFile("index.html");

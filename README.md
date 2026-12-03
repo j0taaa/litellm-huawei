@@ -122,7 +122,8 @@ Run tests:
 python -m pytest
 ```
 
-Run a live smoke test after `docker compose up -d`:
+Run a live smoke test after `docker compose up -d` with the real master key
+exported as `LITELLM_MASTER_KEY`:
 
 ```sh
 ./scripts/smoke.sh

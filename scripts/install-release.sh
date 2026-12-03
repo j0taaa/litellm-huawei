@@ -103,9 +103,8 @@ require_value() {
 
 # Docker Compose expands dollar signs inside double-quoted .env values.
 compose_quote() {
-  printf '"'
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/$$/g'
-  printf '"'
+  escaped="$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/$$/g')"
+  printf '"%s"' "$escaped"
 }
 
 write_env_file() {
