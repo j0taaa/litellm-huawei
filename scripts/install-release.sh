@@ -236,9 +236,14 @@ for attempt in 1 2 3; do
   sleep 3
 done
 
-if ! compose up -d --no-build --pull never --wait --wait-timeout 420 ||
-   ! compose wait model-seed; then
+if ! compose up -d --no-build --pull never --wait --wait-timeout 420; then
   die "Startup failed. Inspect the services with sudo docker compose --project-directory '$install_dir' logs --tail=100"
+fi
+
+# Compose versions differ in how they handle wait after a job has exited.
+seed_container=$(compose ps --all --quiet model-seed)
+if [[ ! $seed_container ]] || [[ $(engine wait "$seed_container" </dev/null) != 0 ]]; then
+  die "Model seeding failed. Inspect it with sudo docker compose --project-directory '$install_dir' logs model-seed"
 fi
 
 proxy_port=$(compose port litellm 4000)

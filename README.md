@@ -78,8 +78,8 @@ Automation that already passes secrets in the environment can use
 same installer to check or bring up services with the saved configuration.
 Use `--upgrade` to refresh the release configuration and images. Back up
 Postgres and the protected `.env` first. For installs in the old
-`huawei-litellm-ui` directory, pass `--install-dir /absolute/path/to/huawei-litellm-ui`
-on each run to retain the original configuration.
+`huawei-litellm-ui` directory, use `--upgrade --install-dir /absolute/path/to/huawei-litellm-ui`
+the first time and keep passing that directory on later runs.
 
 ```sh
 curl -fsSL https://litellm.hwctools.site/install.sh | sudo bash -s -- --upgrade
