@@ -55,7 +55,8 @@ def logger_with_team(monkeypatch, team_metadata):
     return logger
 
 
-def test_post_call_hook_sets_litellm_response_cost_for_tiered_pricing(monkeypatch, tmp_path):
+@pytest.mark.parametrize("deployment_hook", [False, True])
+def test_post_call_hooks_set_litellm_response_cost_for_tiered_pricing(monkeypatch, tmp_path, deployment_hook):
     catalog_path = tmp_path / "catalog.json"
     catalog_path.write_text(json.dumps(CATALOG), encoding="utf-8")
     monkeypatch.setenv("HUAWEI_MAAS_CATALOG_PATH", str(catalog_path))
@@ -66,7 +67,10 @@ def test_post_call_hook_sets_litellm_response_cost_for_tiered_pricing(monkeypatc
         _hidden_params = {}
 
     response = Response()
-    returned = run(logger.async_post_call_success_hook({"model": "glm-5.1"}, {}, response))
+    if deployment_hook:
+        returned = run(logger.async_post_call_success_deployment_hook({"model": "openai/glm-5.1"}, response, None))
+    else:
+        returned = run(logger.async_post_call_success_hook({"model": "glm-5.1"}, {}, response))
 
     assert returned is response
     assert response._hidden_params["response_cost"] == pytest.approx(0.028079577)

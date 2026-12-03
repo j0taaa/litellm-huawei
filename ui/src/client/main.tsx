@@ -122,6 +122,7 @@ function AppLayout({ session, route, onNavigate, onLogout, children }: { session
 }
 
 function liteLLMUiUrl(): string {
+  if (import.meta.env.VITE_LITELLM_UI_URL) return import.meta.env.VITE_LITELLM_UI_URL;
   const host = window.location.hostname.includes(":") ? `[${window.location.hostname}]` : window.location.hostname;
   return `${window.location.protocol}//${host}:4000/ui/`;
 }

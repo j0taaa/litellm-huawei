@@ -192,6 +192,13 @@ class HuaweiMaaSCostLogger(CustomLogger):
         for reservation in _reservations_from_kwargs(kwargs):
             await self._release_reservation(reservation)
 
+    async def async_post_call_success_deployment_hook(self, request_data: dict, response, call_type):
+        # Price the deployment response before LiteLLM builds its spend log payload.
+        model_id = _configured_model(request_data) or _request_model_id(request_data)
+        if model_id and hasattr(response, "_hidden_params"):
+            self._set_huawei_response_cost(model_id, response)
+        return response
+
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict, response):
         model_id = _request_model_id(data)
         if model_id:

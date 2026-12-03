@@ -17,6 +17,10 @@ def model_entries(catalog: dict[str, Any]) -> list[dict[str, Any]]:
         limits = model["limits"]
         input_price = model["pricing"]["input"][0]["tokenPriceUsdPerMillion"]
         output_price = model["pricing"]["output"][0]["tokenPriceUsdPerMillion"]
+        cost_per_token = {
+            "input_cost_per_token": usd_per_million_to_token(float(input_price)),
+            "output_cost_per_token": usd_per_million_to_token(float(output_price)),
+        }
         tiered = len(model["pricing"]["input"]) > 1 or len(model["pricing"]["output"]) > 1
 
         model_list.append(
@@ -27,6 +31,7 @@ def model_entries(catalog: dict[str, Any]) -> list[dict[str, Any]]:
                     "custom_llm_provider": "openai",
                     "api_base": api_base,
                     "api_key": "os.environ/HUAWEI_MAAS_API_KEY",
+                    **cost_per_token,
                 },
                 "model_info": {
                     "key": model_id,
@@ -35,8 +40,7 @@ def model_entries(catalog: dict[str, Any]) -> list[dict[str, Any]]:
                     "max_tokens": limits["maxOutputTokens"],
                     "max_input_tokens": limits["maxInputTokens"],
                     "max_output_tokens": limits["maxOutputTokens"],
-                    "input_cost_per_token": usd_per_million_to_token(float(input_price)),
-                    "output_cost_per_token": usd_per_million_to_token(float(output_price)),
+                    **cost_per_token,
                     "supports_system_messages": True,
                     "supports_function_calling": False,
                     "huawei_maas": {

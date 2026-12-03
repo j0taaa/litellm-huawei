@@ -101,6 +101,8 @@ services:
     build:
       context: ./ui
       dockerfile: Dockerfile
+      args:
+        VITE_LITELLM_UI_URL: ${VITE_LITELLM_UI_URL:-}
     depends_on:
       litellm:
         condition: service_healthy

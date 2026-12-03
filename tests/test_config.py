@@ -19,6 +19,8 @@ def test_model_entries_contains_models():
     assert glm["litellm_params"]["api_key"] == "os.environ/HUAWEI_MAAS_API_KEY"
     assert glm["model_info"]["huawei_maas"]["tiered_pricing"] is True
     assert glm["model_info"]["input_cost_per_token"] == 0.809 / 1_000_000
+    assert glm["litellm_params"]["input_cost_per_token"] == glm["model_info"]["input_cost_per_token"]
+    assert glm["litellm_params"]["output_cost_per_token"] == glm["model_info"]["output_cost_per_token"]
 
 
 def test_render_litellm_config_contains_callback_and_db_settings():

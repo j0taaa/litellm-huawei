@@ -119,6 +119,10 @@ export function modelEntries(catalog: HuaweiCatalog) {
   return catalog.models.map((model) => {
     const inputPrice = model.pricing.input[0].tokenPriceUsdPerMillion;
     const outputPrice = model.pricing.output[0].tokenPriceUsdPerMillion;
+    const costPerToken = {
+      input_cost_per_token: inputPrice / 1_000_000,
+      output_cost_per_token: outputPrice / 1_000_000
+    };
     const tiered = model.pricing.input.length > 1 || model.pricing.output.length > 1;
     return {
       model_name: model.id,
@@ -126,7 +130,8 @@ export function modelEntries(catalog: HuaweiCatalog) {
         model: model.id,
         custom_llm_provider: "openai",
         api_base: apiBase,
-        api_key: "os.environ/HUAWEI_MAAS_API_KEY"
+        api_key: "os.environ/HUAWEI_MAAS_API_KEY",
+        ...costPerToken
       },
       model_info: {
         key: model.id,
@@ -135,8 +140,7 @@ export function modelEntries(catalog: HuaweiCatalog) {
         max_tokens: model.limits.maxOutputTokens,
         max_input_tokens: model.limits.maxInputTokens,
         max_output_tokens: model.limits.maxOutputTokens,
-        input_cost_per_token: inputPrice / 1_000_000,
-        output_cost_per_token: outputPrice / 1_000_000,
+        ...costPerToken,
         supports_system_messages: true,
         supports_function_calling: false,
         huawei_maas: {

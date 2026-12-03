@@ -6,6 +6,7 @@ RUN npm ci
 FROM deps AS build
 COPY tsconfig*.json vite.config.ts ./
 COPY src ./src
+ARG VITE_LITELLM_UI_URL
 RUN npm run build
 
 FROM node:24-alpine AS runtime
