@@ -5,13 +5,12 @@ import { api, messageFor, useResource } from "../api";
 import { EmptyState, Header, ResourceError, Modal } from "../components";
 import { defaultModelForm, defaultPricingRanges, modelFormFromInfo, modelPayload } from "../form-state";
 import type { ModelFormState, PricingRangeForm } from "../types";
-import { perMillion } from "../utils";
 
 export function ModelsPage() {
   const [mutationError, setMutationError] = useState("");
   const [deleting, setDeleting] = useState(false);
   const { data, loading, error: loadError, reload } = useResource<{ data?: ModelInfo[] }>("/api/models");
-  const [modalOpen, setModalOpen] = useState(false);
+  const [modelDialog, setModelDialog] = useState<"Add model" | "Add OpenRouter model" | "Edit model" | null>(null);
   const [editingModel, setEditingModel] = useState<ModelInfo | null>(null);
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -24,7 +23,7 @@ export function ModelsPage() {
     setMutationError("");
     setEditingModel(null);
     setForm(defaultModelForm);
-    setModalOpen(true);
+    setModelDialog("Add model");
   }
 
   function openCreateOpenRouterModel() {
@@ -38,18 +37,19 @@ export function ModelsPage() {
       supports_vision: true,
       pricing_ranges: defaultPricingRanges()
     });
-    setModalOpen(true);
+    setModelDialog("Add OpenRouter model");
   }
 
   function openEditModel(model: ModelInfo) {
     setMutationError("");
     setEditingModel(model);
     setForm(modelFormFromInfo(model));
-    setModalOpen(true);
+    setModelDialog("Edit model");
   }
 
   function closeModelModal() {
-    setModalOpen(false);
+    setModelDialog(null);
+    setMutationError("");
     setEditingModel(null);
     setForm(defaultModelForm);
   }
@@ -67,7 +67,7 @@ export function ModelsPage() {
       const nextStart = previous?.end && Number.isFinite(Number(previous.end)) ? String(Number(previous.end) + 1) : "";
       return {
         ...current,
-        pricing_ranges: [...current.pricing_ranges, { start: nextStart, end: "1000000", input_cost_per_million: "", output_cost_per_million: "" }]
+        pricing_ranges: [...current.pricing_ranges, { start: nextStart, end: "", input_cost_per_million: "", output_cost_per_million: "" }]
       };
     });
   }
@@ -81,6 +81,7 @@ export function ModelsPage() {
 
   async function saveModel(event: React.FormEvent) {
     event.preventDefault();
+    if (saving) return;
     setMutationError("");
     setSaving(true);
     const payload = modelPayload(form, editingModel);
@@ -116,13 +117,13 @@ export function ModelsPage() {
   }
 
   async function syncCatalog() {
-    if (!window.confirm("Sync the Huawei MaaS catalog and remove retired catalog deployments?")) return;
+    if (syncing || deleting || !window.confirm("Sync the Huawei MaaS catalog? This adds new catalog deployments, updates existing ones, and removes retired ones.")) return;
     setSyncing(true);
     setSyncMessage("");
     setSyncError(false);
     try {
-      const result = await api<{ models: number; created: number }>("/api/models/sync", { method: "POST" });
-      setSyncMessage(`Synced ${result.created || result.models} Huawei MaaS models from the catalog.`);
+      const { models, created, updated, deleted } = await api<{ models: number; created: number; updated: number; deleted: number }>("/api/models/sync", { method: "POST" });
+      setSyncMessage(`Huawei MaaS catalog synced. ${models.toLocaleString()} in catalog, ${created.toLocaleString()} added, ${updated.toLocaleString()} updated, ${deleted.toLocaleString()} removed.`);
       reload();
     } catch (error) {
       setSyncMessage(error instanceof Error ? error.message : "Catalog sync failed");
@@ -133,18 +134,18 @@ export function ModelsPage() {
   }
 
   return (
-    <section>
+    <section className="management-page keys-teams-models">
       <Header
         icon={<Layers3 size={22} />}
         title="Models"
         tone="rose"
-        action={<div className="header-actions"><button className="secondary" onClick={reload}><RefreshCcw size={16} /> Refresh</button><button className="secondary" onClick={syncCatalog} disabled={syncing}><RefreshCcw size={16} /> {syncing ? "Syncing" : "Sync catalog"}</button><button className="secondary" onClick={openCreateOpenRouterModel}><Globe2 size={16} /> Add OpenRouter</button><button className="primary" onClick={openCreateModel}><Plus size={16} /> Add model</button></div>}
+        action={<div className="header-actions"><button className="secondary" onClick={reload} disabled={loading || syncing || deleting}><RefreshCcw size={16} /> Refresh</button><button className="secondary" onClick={syncCatalog} disabled={syncing || deleting}><RefreshCcw size={16} /> {syncing ? "Syncing…" : "Sync catalog"}</button><button className="secondary" onClick={openCreateOpenRouterModel} disabled={syncing || deleting}><Globe2 size={16} /> Add OpenRouter</button><button className="primary" onClick={openCreateModel} disabled={syncing || deleting}><Plus size={16} /> Add model</button></div>}
       />
-      {syncMessage ? <div className={syncError ? "error" : "notice"}>{syncMessage}</div> : null}
-      {mutationError && !modalOpen && <div className="error" role="alert">{mutationError}</div>}
-      {modalOpen ? (
-        <Modal title={editingModel ? "Edit model" : "Add model"} onClose={closeModelModal}>
-          <form className="modal-form" onSubmit={saveModel}>
+      {syncMessage ? <div className={syncError ? "error" : "notice"} role={syncError ? "alert" : "status"}>{syncMessage}</div> : null}
+      {mutationError && !modelDialog && <div className="error" role="alert">{mutationError}</div>}
+      {modelDialog ? (
+        <Modal className="management-dialog keys-teams-models" title={modelDialog} onClose={closeModelModal} busy={saving}>
+          <form className="modal-form management-form" onSubmit={saveModel}>
             {mutationError && <div className="error wide-field" role="alert">{mutationError}</div>}
             <label>Model name<input value={form.model_name} onChange={(e) => setForm({ ...form, model_name: e.target.value })} required /></label>
             <label>Upstream model<input value={form.upstream_model} onChange={(e) => setForm({ ...form, upstream_model: e.target.value })} required /></label>
@@ -155,7 +156,7 @@ export function ModelsPage() {
             <label className="toggle-row"><input type="checkbox" checked={form.supports_vision} onChange={(e) => setForm({ ...form, supports_vision: e.target.checked })} /> <span>Supports image input</span></label>
             <fieldset className="config-section">
               <span className="field-label">Limits and pricing</span>
-              <div className="config-grid">
+              <div className="config-grid model-limits">
                 <label>Max input tokens<input type="number" min="1" step="1" value={form.max_input_tokens} onChange={(e) => setForm({ ...form, max_input_tokens: e.target.value })} /></label>
                 <label>Max output tokens<input type="number" min="1" step="1" value={form.max_output_tokens} onChange={(e) => setForm({ ...form, max_output_tokens: e.target.value })} /></label>
                 <label>Input USD / 1M<input type="number" min="0" step="0.000001" value={form.input_cost_per_million} onChange={(e) => setForm({ ...form, input_cost_per_million: e.target.value })} /></label>
@@ -177,41 +178,41 @@ export function ModelsPage() {
               </label>
               {form.tiered_pricing ? (
                 <div className="pricing-ranges">
-                  <p className="field-note">LiteLLM uses the first range as the base rate. Additional ranges are for display. The Huawei callback uses its own catalog rates for billing.</p>
+                  <p className="field-note">LiteLLM uses the first range as the base rate. Additional ranges are for display. When active, the Huawei callback bills Huawei MaaS using catalog rates.</p>
                   {form.pricing_ranges.map((range, index) => (
                     <div className="pricing-range" key={index}>
                       <label>From tokens<input aria-label={`Range ${index + 1} from tokens`} type="number" min="0" step="1" value={range.start} onChange={(e) => updatePricingRange(index, { start: e.target.value })} required /></label>
                       <label>To tokens<input aria-label={`Range ${index + 1} to tokens`} type="number" min="1" step="1" value={range.end} onChange={(e) => updatePricingRange(index, { end: e.target.value })} required /></label>
                       <label>Input USD / 1M<input aria-label={`Range ${index + 1} input USD per 1M`} type="number" min="0" step="0.000001" value={range.input_cost_per_million} onChange={(e) => updatePricingRange(index, { input_cost_per_million: e.target.value })} required /></label>
                       <label>Output USD / 1M<input aria-label={`Range ${index + 1} output USD per 1M`} type="number" min="0" step="0.000001" value={range.output_cost_per_million} onChange={(e) => updatePricingRange(index, { output_cost_per_million: e.target.value })} required /></label>
-                      <button type="button" className="icon danger" aria-label="Remove pricing range" title="Remove pricing range" onClick={() => removePricingRange(index)} disabled={form.pricing_ranges.length === 1}><Trash2 size={16} /></button>
+                      <button type="button" className="icon danger" aria-label={`Remove pricing range ${index + 1}`} title={`Remove pricing range ${index + 1}`} onClick={() => removePricingRange(index)} disabled={form.pricing_ranges.length === 1}><Trash2 size={16} /></button>
                     </div>
                   ))}
                   <button type="button" className="secondary pricing-add" onClick={addPricingRange}><Plus size={16} /> Add range</button>
                 </div>
               ) : null}
             </fieldset>
-            <div className="modal-actions"><button type="button" className="secondary" onClick={closeModelModal}>Cancel</button><button className="primary" disabled={saving}>{saving ? "Saving" : editingModel ? "Save changes" : "Add model"}</button></div>
+            <div className="modal-actions"><button type="button" className="secondary" onClick={closeModelModal} disabled={saving}>Cancel</button><button className="primary" disabled={saving}>{saving ? "Saving" : editingModel ? "Save changes" : modelDialog}</button></div>
           </form>
         </Modal>
       ) : null}
-      {loadError ? <ResourceError error={loadError} retry={reload} /> : loading ? <EmptyState text="Loading models" /> : (
+      {loadError ? <ResourceError error={loadError} retry={reload} /> : loading ? <EmptyState text="Loading models" /> : !models.length ? <EmptyState text="No models configured." /> : (
         <table>
-          <thead><tr><th>Name</th><th>Upstream</th><th>Provider</th><th>Vision</th><th>Context</th><th>Output</th><th>Input / 1M</th><th>Output / 1M</th><th></th></tr></thead>
+          <thead><tr><th>Name</th><th>Upstream</th><th>Provider</th><th>Vision</th><th>Max input</th><th>Max output</th><th>Input / 1M</th><th>Output / 1M</th><th className="management-actions-heading">Actions</th></tr></thead>
           <tbody>{models.map((model) => (
             <tr key={model.model_info?.id || model.model_name}>
-              <td data-label="Name">{model.model_name}{model.display_name && model.display_name !== model.model_name && <small className="muted model-display">{model.display_name}</small>}</td>
+              <td data-label="Name"><span><span>{model.model_name}</span>{model.display_name && model.display_name !== model.model_name && <small className="muted model-display">{model.display_name}</small>}</span></td>
               <td data-label="Upstream">{model.litellm_params?.model || "-"}</td>
               <td data-label="Provider" title={rawProviderLabel(model)}>{providerLabel(model)}</td>
               <td data-label="Vision">{(model.model_info?.huawei_maas?.supports_vision ?? model.model_info?.supports_vision) ? "Yes" : "No"}</td>
-              <td data-label="Context">{model.model_info?.max_input_tokens || "-"}</td>
-              <td data-label="Output">{model.model_info?.max_output_tokens || "-"}</td>
+              <td data-label="Max input"><TokenCount value={model.model_info?.max_input_tokens} /></td>
+              <td data-label="Max output"><TokenCount value={model.model_info?.max_output_tokens} /></td>
               <td data-label="Input / 1M">{perMillion(model.model_info?.input_cost_per_token)}</td>
               <td data-label="Output / 1M">{perMillion(model.model_info?.output_cost_per_token)}</td>
               <td data-label="Actions">
                 <div className="row-actions">
-                  <button className="icon" onClick={() => openEditModel(model)} aria-label="Edit model" title="Edit model"><Pencil size={16} /></button>
-                  <button className="icon danger" onClick={() => deleteModel(model)} aria-label="Delete model" title="Delete model" disabled={deleting || !model.model_info?.id}><Trash2 size={16} /></button>
+                  <button className="icon" onClick={() => openEditModel(model)} aria-label="Edit model" title={model.model_info?.id ? "Edit model" : "Model identifier unavailable"} disabled={syncing || deleting || !model.model_info?.id}><Pencil size={16} /></button>
+                  <button className="icon danger" onClick={() => deleteModel(model)} aria-label="Delete model" title="Delete model" disabled={syncing || deleting || !model.model_info?.id}><Trash2 size={16} /></button>
                 </div>
               </td>
             </tr>
@@ -222,10 +223,24 @@ export function ModelsPage() {
   );
 }
 
+const compactTokens = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+const unitPrice = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 6 });
+
+function TokenCount({ value }: { value?: number }) {
+  if (value == null) return "—";
+  const exact = `${value.toLocaleString()} tokens`;
+  return <span title={exact} aria-label={exact}>{value >= 10_000 ? compactTokens.format(value) : value.toLocaleString()}</span>;
+}
+
+function perMillion(value?: number): string {
+  return value == null ? "—" : unitPrice.format(value * 1_000_000);
+}
+
 function providerLabel(model: ModelInfo): string {
   const rawProvider = model.litellm_params?.custom_llm_provider || model.model_info?.litellm_provider || "";
   if (rawProvider === "openai" && isHuaweiMaaSModel(model)) return "Huawei Cloud MaaS";
-  return rawProvider || "-";
+  if (rawProvider === "openrouter") return "OpenRouter";
+  return rawProvider || "—";
 }
 
 function rawProviderLabel(model: ModelInfo): string {

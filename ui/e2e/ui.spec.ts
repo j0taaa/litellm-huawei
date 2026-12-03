@@ -128,7 +128,7 @@ test("navigate main MaaS UI pages", async ({ page }) => {
     const method = route.request().method();
     if (route.request().url().endsWith("/api/models/sync")) {
       modelSyncCalled = true;
-      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ models: 1, created: 1, deleted: 1 }) });
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ models: 1, created: 1, updated: 0, deleted: 1 }) });
       return;
     }
     if (method === "GET") {
@@ -266,7 +266,7 @@ test("navigate main MaaS UI pages", async ({ page }) => {
   await page.getByTitle("Edit key").first().click();
   await expect(page.getByRole("dialog", { name: "Edit key" })).toBeVisible();
   await expect(page.getByPlaceholder("Production app")).toHaveValue("Delete test");
-  await expect(page.getByLabel("Budget USD")).toHaveValue("25");
+  await expect(page.getByLabel("Budget (USD)")).toHaveValue("25");
   await expect(page.getByLabel("Max TPS")).toHaveValue("2");
   await expect(page.getByLabel("Max TPM")).toHaveValue("1000");
   await expect(page.getByLabel("Max parallel")).toHaveValue("2");
@@ -300,7 +300,7 @@ test("navigate main MaaS UI pages", async ({ page }) => {
   await page.getByTitle("Clone key").first().click();
   await expect(page.getByRole("dialog", { name: "Clone key" })).toBeVisible();
   await expect(page.getByPlaceholder("Production app")).toHaveValue("Delete test copy");
-  await expect(page.getByLabel("Budget USD")).toHaveValue("25");
+  await expect(page.getByLabel("Budget (USD)")).toHaveValue("25");
   await expect(page.getByLabel("Max TPS")).toHaveValue("2");
   await expect(page.getByLabel("Access timezone")).toHaveValue("UTC");
   await expect(page.getByLabel("Enable web search augmentation")).toBeChecked();
@@ -424,7 +424,7 @@ test("navigate main MaaS UI pages", async ({ page }) => {
   await page.getByTitle("Edit team").click();
   await expect(page.getByRole("dialog", { name: "Edit team" })).toBeVisible();
   await expect(page.getByPlaceholder("Platform team")).toHaveValue("Safety team");
-  await expect(page.getByLabel("Budget USD")).toHaveValue("50");
+  await expect(page.getByLabel("Budget (USD)")).toHaveValue("50");
   await expect(page.getByLabel("Max TPS")).toHaveValue("3");
   await expect(page.getByLabel("Max TPM")).toHaveValue("2000");
   await expect(page.getByLabel("Max parallel")).toHaveValue("4");
@@ -461,7 +461,7 @@ test("navigate main MaaS UI pages", async ({ page }) => {
   await expect(page.locator("td[data-label=Name]").getByText("glm-test", { exact: true })).toBeVisible();
   await expect(page.getByRole("row", { name: /glm-test/ }).getByRole("cell", { name: "Huawei Cloud MaaS" })).toBeVisible();
   await page.getByRole("button", { name: "Sync catalog" }).click();
-  await expect(page.getByText("Synced 1 Huawei MaaS models from the catalog.")).toBeVisible();
+  await expect(page.getByText("Huawei MaaS catalog synced. 1 in catalog, 1 added, 0 updated, 1 removed.")).toBeVisible();
   expect(modelSyncCalled).toBe(true);
   await page.getByRole("button", { name: "Add model" }).click();
   await page.getByLabel("Model name").fill("new-model");
@@ -503,7 +503,7 @@ test("navigate main MaaS UI pages", async ({ page }) => {
     }
   });
   await page.getByRole("button", { name: "Add OpenRouter" }).click();
-  await expect(page.getByRole("dialog", { name: "Add model" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Add OpenRouter model" })).toBeVisible();
   await expect(page.getByLabel("LiteLLM provider")).toHaveValue("openrouter");
   await expect(page.getByLabel("API base")).toHaveValue("https://openrouter.ai/api/v1");
   await expect(page.getByLabel("API key reference")).toHaveValue("os.environ/OPENROUTER_API_KEY");

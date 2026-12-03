@@ -225,6 +225,14 @@ export function sharedLimitMetadata(form: KeyFormState | TeamFormState): Record<
   });
 }
 
+function requestsPerMinute(value: string): number {
+  const requestsPerSecond = Number(value);
+  const scaled = requestsPerSecond * 60;
+  const nearest = Math.round(scaled);
+  // Preserve saved whole RPM values when their TPS representation is a repeating decimal.
+  return nearest / 60 === requestsPerSecond ? nearest : Math.ceil(scaled);
+}
+
 export function keyPayload(form: KeyFormState, mode: "create" | "edit" | "clone", huaweiCallback = true): Record<string, unknown> {
   const editing = mode === "edit";
   const metadata = sharedLimitMetadata(form);
@@ -234,7 +242,7 @@ export function keyPayload(form: KeyFormState, mode: "create" | "edit" | "clone"
     duration: !editing && form.expires ? `${form.durationAmount}${form.durationUnit}` : undefined,
     max_budget: form.max_budget ? Number(form.max_budget) : (editing ? null : undefined),
     budget_duration: form.resetBudget ? `${form.budgetResetAmount}${form.budgetResetUnit}` : (editing ? null : undefined),
-    rpm_limit: form.max_tps ? Math.ceil(Number(form.max_tps) * 60) : (editing ? null : undefined),
+    rpm_limit: form.max_tps ? requestsPerMinute(form.max_tps) : (editing ? null : undefined),
     tpm_limit: form.max_tpm ? Number(form.max_tpm) : (editing ? null : undefined),
     max_parallel_requests: form.max_parallel_requests ? Number(form.max_parallel_requests) : (editing ? null : undefined),
     metadata: huaweiCallback ? (editing ? {
@@ -253,7 +261,7 @@ export function teamPayload(form: TeamFormState, editing: boolean, huaweiCallbac
     team_alias: form.team_alias || (editing ? null : undefined),
     max_budget: form.max_budget ? Number(form.max_budget) : (editing ? null : undefined),
     budget_duration: form.resetBudget ? `${form.budgetResetAmount}${form.budgetResetUnit}` : (editing ? null : undefined),
-    rpm_limit: form.max_tps ? Math.ceil(Number(form.max_tps) * 60) : (editing ? null : undefined),
+    rpm_limit: form.max_tps ? requestsPerMinute(form.max_tps) : (editing ? null : undefined),
     tpm_limit: form.max_tpm ? Number(form.max_tpm) : (editing ? null : undefined),
     max_parallel_requests: form.max_parallel_requests ? Number(form.max_parallel_requests) : (editing ? null : undefined),
     metadata: huaweiCallback ? (editing ? {

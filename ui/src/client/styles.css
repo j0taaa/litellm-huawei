@@ -958,3 +958,57 @@ body:has(.gateway-resource-dialog[open]) { overflow: hidden; }
   .login-panel input, .gateway-resource-dialog :is(input:not([type="checkbox"]), select, textarea) { font-size: 16px; }
   .gateway-resource-dialog .rule-editor .config-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Keys, Teams, and Models */
+.management-page.keys-teams-models > :is(.error, .notice) { margin-bottom: 14px; }
+.key-page-footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding-top: 12px; }
+.key-page-footer .pagination { padding-top: 0; margin-inline-start: auto; }
+
+.management-dialog.keys-teams-models { max-height: calc(100dvh - 36px); scroll-padding-block: 74px; overscroll-behavior: contain; }
+body:has(.management-dialog.keys-teams-models[open]) { overflow: hidden; }
+.management-dialog.keys-teams-models .modal-header { position: sticky; top: 0; z-index: 4; background: #fff; }
+.management-dialog.keys-teams-models .modal-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  display: flex;
+  margin: 0 -18px -18px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  background: #fff;
+}
+.management-dialog.keys-teams-models :is(.management-form, .key-result) { padding-bottom: 18px; }
+.management-form .callback-notice { margin: 0; }
+.management-form :is(.config-grid, .duration-controls) { align-items: end; }
+.management-form .duration-controls, .management-form .schedule-grid, .management-form .model-limits { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.management-form .callback-controls {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 12px;
+}
+.management-form .callback-controls > .config-section { grid-column: auto; margin: 0; }
+.management-form .callback-controls .config-grid { grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); }
+.management-form .model-check span { white-space: normal; }
+.management-form .model-access-header, .management-form .model-actions { flex-wrap: wrap; }
+.management-form .pricing-range { grid-template-columns: repeat(4, minmax(0, 1fr)) auto; }
+.management-form .text-action:disabled { opacity: 0.5; text-decoration: none; }
+.management-form .model-access > .error { margin-top: 8px; }
+.key-result > p, .key-result .secret { margin: 0; }
+.key-result .secret { flex-wrap: wrap; justify-content: space-between; }
+.key-result .secret code { min-width: 0; overflow-wrap: anywhere; user-select: all; }
+.key-result .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+@media (max-width: 560px) {
+  .management-dialog.keys-teams-models { width: calc(100% - 24px); max-height: calc(100dvh - 24px); }
+  .management-dialog.keys-teams-models .modal-actions button { flex: 0 1 auto; }
+  .management-form .config-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .management-form :is(.callback-controls, .model-checks) { grid-template-columns: minmax(0, 1fr); }
+  .management-form .pricing-range { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .management-form .pricing-range button { grid-column: 2; justify-self: end; }
+}
+
+@media (max-width: 360px) {
+  .management-form .weekday-checks { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
