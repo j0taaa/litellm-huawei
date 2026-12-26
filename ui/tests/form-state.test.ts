@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { keyFormFromRow, keyPayload, modelFormFromInfo, modelPayload } from "../src/client/form-state";
+import { teamFormFromRow, teamPayload, keyFormFromRow, keyPayload, modelFormFromInfo, modelPayload } from "../src/client/form-state";
 
 it("keeps model aliases and only submits new model credentials when supplied", () => {
   const existing = {
@@ -52,4 +52,21 @@ it("preserves cached and off-peak pricing when editing a flat-rate catalog model
   const form = modelFormFromInfo(existing);
   expect(modelPayload({ ...form, model_name: "new-alias" }, existing))
     .toMatchObject({ model_info: { huawei_maas: { pricing } } });
+});
+
+it("keeps additional access rules and second-based resets for both edit forms", () => {
+  const metadata = {
+    huawei_token_budget: { max_tokens: 200, reset_duration: "30s" },
+    huawei_time_access: { timezone: "UTC", rules: [{ days: [1] }, { days: [2], start: "08:00", end: "12:00" }] }
+  };
+  expect(keyPayload(keyFormFromRow({ metadata }), "edit")).toMatchObject({ metadata });
+  expect(teamPayload(teamFormFromRow({ team_id: "test", metadata }), true)).toMatchObject({ metadata });
+});
+
+it("keeps independent output tier boundaries after a display name change", () => {
+  const ranges = (end: number) => [{ start: 0, end, tokenPriceUsdPerMillion: 1 }, { start: end + 1, end: 100, tokenPriceUsdPerMillion: 2 }];
+  const pricing = { input: ranges(49), output: ranges(19) };
+  const existing = { model_name: "test", model_info: { huawei_maas: { tiered_pricing: true, pricing } } };
+  const form = { ...modelFormFromInfo(existing), display_name: "new" };
+  expect(modelPayload(form, existing)).toMatchObject({ model_info: { huawei_maas: { pricing } } });
 });

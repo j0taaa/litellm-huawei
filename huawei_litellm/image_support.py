@@ -136,21 +136,22 @@ def _choice_text(response: dict[str, Any]) -> str:
 
 
 def _remove_images_and_append_analysis(data: dict[str, Any], extracted: str, vision_model: str) -> None:
-    appended = False
+    target = None
     messages = data.get("messages")
     if isinstance(messages, list):
         for message in messages:
             if not isinstance(message, dict):
                 continue
             content = message.get("content")
-            if not isinstance(content, list):
+            if not isinstance(content, list) or not _image_parts({"messages": [message]}):
                 continue
             text = "\n".join(part["text"] for part in content if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str))
             message["content"] = text
-            if message.get("role") == "user" and not appended:
-                message["content"] = f"{text}\n\nImage analysis:\n{extracted}".strip()
-                appended = True
-    if not appended and isinstance(messages, list):
+            if message.get("role") == "user":
+                target = message
+    if target is not None:
+        target["content"] = f"{target['content']}\n\nImage analysis:\n{extracted}".strip()
+    elif isinstance(messages, list):
         messages.append({"role": "user", "content": f"Image analysis:\n{extracted}"})
 
     metadata = proxy_metadata(data)

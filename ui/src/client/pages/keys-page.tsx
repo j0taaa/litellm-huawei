@@ -296,7 +296,8 @@ export function KeysPage({ isAdmin, huaweiCallback }: { isAdmin: boolean; huawei
                           />
                         </label>
                         <label>Token reset unit
-                          <select value={form.tokenBudgetResetUnit} onChange={(e) => setForm({ ...form, tokenBudgetResetUnit: e.target.value as DurationUnit })}>
+                          <select value={form.tokenBudgetResetUnit} onChange={(e) => setForm({ ...form, tokenBudgetResetUnit: e.target.value as DurationUnit | "s" })}>
+                            <option value="s">Seconds</option>
                             <option value="m">Minutes</option>
                             <option value="h">Hours</option>
                             <option value="d">Days</option>

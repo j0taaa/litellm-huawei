@@ -163,7 +163,8 @@ export function TeamsPage({ huaweiCallback }: { huaweiCallback: boolean }) {
                     <div className="duration-controls">
                       <label>Token reset every<input type="number" min="1" step="1" value={form.tokenBudgetResetAmount} onChange={(e) => setForm({ ...form, tokenBudgetResetAmount: Math.max(1, Number(e.target.value) || 1) })} /></label>
                       <label>Token reset unit
-                        <select value={form.tokenBudgetResetUnit} onChange={(e) => setForm({ ...form, tokenBudgetResetUnit: e.target.value as DurationUnit })}>
+                        <select value={form.tokenBudgetResetUnit} onChange={(e) => setForm({ ...form, tokenBudgetResetUnit: e.target.value as DurationUnit | "s" })}>
+                          <option value="s">Seconds</option>
                           <option value="m">Minutes</option>
                           <option value="h">Hours</option>
                           <option value="d">Days</option>

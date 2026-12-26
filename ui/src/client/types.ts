@@ -28,7 +28,8 @@ export type KeyFormState = {
   tokenBudgetTokens: string;
   tokenBudgetReset: boolean;
   tokenBudgetResetAmount: number;
-  tokenBudgetResetUnit: DurationUnit;
+  tokenBudgetResetUnit: DurationUnit | "s";
+  additionalAccessRules?: unknown[];
   accessSchedule: boolean;
   accessTimezone: string;
   accessDays: number[];
@@ -61,7 +62,8 @@ export type TeamFormState = {
   tokenBudgetTokens: string;
   tokenBudgetReset: boolean;
   tokenBudgetResetAmount: number;
-  tokenBudgetResetUnit: DurationUnit;
+  tokenBudgetResetUnit: DurationUnit | "s";
+  additionalAccessRules?: unknown[];
   accessSchedule: boolean;
   accessTimezone: string;
   accessDays: number[];

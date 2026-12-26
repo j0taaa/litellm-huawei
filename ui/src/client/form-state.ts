@@ -206,7 +206,8 @@ export function sharedLimitMetadata(form: KeyFormState | TeamFormState): Record<
           days: form.accessDays,
           start: form.accessHours ? form.accessStart : undefined,
           end: form.accessHours ? form.accessEnd : undefined
-        })
+        }),
+        ...(form.additionalAccessRules ?? [])
       ]
     }) : undefined,
     huawei_web_search: form.webSearch.enabled ? clean({
@@ -284,7 +285,7 @@ export function teamFormFromRow(row: TeamRow, policies: PromptPolicy[] = [], ski
     ? timeAccess.rules[0] as Record<string, unknown>
     : {};
   const budgetDuration = parseDurationValue(row.budget_duration);
-  const tokenReset = parseDurationValue(stringField(tokenBudget, "reset_duration"));
+  const tokenReset = parseTokenReset(stringField(tokenBudget, "reset_duration"));
   const accessDays = Array.isArray(firstRule.days) ? firstRule.days.filter((day): day is number => typeof day === "number") : defaultTeamForm.accessDays;
   return {
     ...defaultTeamForm,
@@ -302,6 +303,7 @@ export function teamFormFromRow(row: TeamRow, policies: PromptPolicy[] = [], ski
     tokenBudgetResetAmount: tokenReset.amount,
     tokenBudgetResetUnit: tokenReset.unit,
     accessSchedule: Object.keys(timeAccess).length > 0,
+    additionalAccessRules: Array.isArray(timeAccess.rules) ? timeAccess.rules.slice(1) : [],
     accessTimezone: stringField(timeAccess, "timezone") || defaultTeamForm.accessTimezone,
     accessDays: accessDays.length ? accessDays : defaultTeamForm.accessDays,
     accessHours: typeof firstRule.start === "string" && typeof firstRule.end === "string",
@@ -332,7 +334,7 @@ export function keyFormFromRow(row: ApiKeyRow, policies: PromptPolicy[] = [], ke
     ? timeAccess.rules[0] as Record<string, unknown>
     : {};
   const budgetDuration = parseDurationValue(row.budget_duration);
-  const tokenReset = parseDurationValue(stringField(tokenBudget, "reset_duration"));
+  const tokenReset = parseTokenReset(stringField(tokenBudget, "reset_duration"));
   const accessDays = Array.isArray(firstRule.days) ? firstRule.days.filter((day): day is number => typeof day === "number") : defaultKeyForm.accessDays;
   const accessStart = typeof firstRule.start === "string" ? firstRule.start : defaultKeyForm.accessStart;
   const accessEnd = typeof firstRule.end === "string" ? firstRule.end : defaultKeyForm.accessEnd;
@@ -356,6 +358,7 @@ export function keyFormFromRow(row: ApiKeyRow, policies: PromptPolicy[] = [], ke
     tokenBudgetResetAmount: tokenReset.amount,
     tokenBudgetResetUnit: tokenReset.unit,
     accessSchedule: Object.keys(timeAccess).length > 0,
+    additionalAccessRules: Array.isArray(timeAccess.rules) ? timeAccess.rules.slice(1) : [],
     accessTimezone: stringField(timeAccess, "timezone") || defaultKeyForm.accessTimezone,
     accessDays: accessDays.length ? accessDays : defaultKeyForm.accessDays,
     accessHours: typeof firstRule.start === "string" && typeof firstRule.end === "string",
@@ -405,6 +408,11 @@ function numberField(value: Record<string, unknown>, key: string): number | null
   return null;
 }
 
+function parseTokenReset(value: string | null) {
+  if (value && /^[1-9]\d*s$/.test(value)) return { amount: Number(value.slice(0, -1)), unit: "s" as const };
+  return parseDurationValue(value);
+}
+
 export function parseDurationValue(value: unknown): { amount: number; unit: DurationUnit } {
   if (typeof value !== "string" || value.length < 2) return { amount: 30, unit: "d" };
   const unit = value.slice(-1);
@@ -444,7 +452,11 @@ export function modelPayload(form: ModelFormState, existing: ModelInfo | null): 
   const outputCost = outputCostPerMillion ? Number(outputCostPerMillion) / 1_000_000 : undefined;
   const maxInput = form.max_input_tokens ? Number(form.max_input_tokens) : undefined;
   const maxOutput = form.max_output_tokens ? Number(form.max_output_tokens) : undefined;
-  const huaweiPricing = {
+  // The editor shares boundaries between directions. Keep independent tiers on unrelated edits.
+  const previous = existing?.model_info?.huawei_maas;
+  const keepPricing = existing && previous?.tiered_pricing &&
+    JSON.stringify(form.pricing_ranges) === JSON.stringify(pricingRangesFromInfo(existing));
+  const huaweiPricing = keepPricing ? previous.pricing : {
     input: pricingRanges.map((range) => ({
       start: Number(range.start),
       end: Number(range.end),

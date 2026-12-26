@@ -85,3 +85,15 @@ def test_image_extraction_requires_internal_key_when_user_key_is_unavailable(mon
         assert str(exc) == "image_support_internal_key_missing"
     else:
         raise AssertionError("missing internal key should fail")
+
+
+def test_analysis_belongs_to_the_image_bearing_turn():
+    first = [{"type": "text", "text": "Earlier question"}]
+    data = {"messages": [
+        {"role": "user", "content": first},
+        {"role": "assistant", "content": "Earlier answer"},
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "test"}}]},
+    ]}
+    image_support._remove_images_and_append_analysis(data, "A chart", "vision")
+    assert data["messages"][0]["content"] == first
+    assert data["messages"][2]["content"] == "Image analysis:\nA chart"
