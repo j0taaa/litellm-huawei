@@ -3,12 +3,12 @@ import { CalendarClock, Copy, KeyRound, Pencil, Plus, Power, RefreshCcw, Trash2 
 import type { ApiKeyListRow, ModelInfo, PromptPolicy, PromptSkill, SearchTool, TeamRow } from "../../shared/types";
 import { api, messageFor, useKeys, useResource } from "../api";
 import { EmptyState, Header, ResourceError, Modal, Pagination, StatusBadge } from "../components";
-import { defaultKeyForm, keyFormFromRow, keyIdentifier, keyPayload, normalizeKeyRow, timezones, weekDays } from "../form-state";
+import { defaultKeyForm, keyFormFromRow, keyIdentifier, keyPayload, normalizeKeyRow, accessRuleError } from "../form-state";
 import { ImageAnalysisControls } from "../image-analysis-controls";
 import type { DurationUnit, KeyFormState } from "../types";
 import { currency, mask } from "../utils";
 import { WebSearchControls } from "../web-search-controls";
-import { AssignmentField, CallbackSettingsNote } from "./keys-teams-fields";
+import { AccessWindows, AssignmentField, CallbackSettingsNote } from "./keys-teams-fields";
 
 export function KeysPage({ isAdmin, huaweiCallback }: { isAdmin: boolean; huaweiCallback: boolean }) {
   const [mutationError, setMutationError] = useState("");
@@ -37,7 +37,7 @@ export function KeysPage({ isAdmin, huaweiCallback }: { isAdmin: boolean; huawei
   const policies = policiesResource.data?.policies || [];
   const skills = skillsResource.data?.skills || [];
   const searchTools = searchToolsResource.data?.search_tools || [];
-  const scheduleInvalid = huaweiCallback && form.accessSchedule && form.accessDays.length === 0;
+  const scheduleInvalid = huaweiCallback && form.accessSchedule && form.accessRules.some(rule => accessRuleError(rule));
 
   const assignmentsPending = policiesResource.loading || skillsResource.loading;
   const assignmentsError = huaweiCallback && (policiesResource.error || skillsResource.error);
@@ -63,7 +63,7 @@ export function KeysPage({ isAdmin, huaweiCallback }: { isAdmin: boolean; huawei
 
   async function submitKey(event: React.FormEvent) {
     event.preventDefault();
-    if (creating) return;
+    if (creating || scheduleInvalid) return;
     setMutationError("");
     setCreating(true);
     const editingId = editingKey ? keyIdentifier(editingKey) : "";
@@ -85,12 +85,6 @@ export function KeysPage({ isAdmin, huaweiCallback }: { isAdmin: boolean; huawei
     }
   }
 
-  function toggleAccessDay(day: number) {
-    const nextDays = form.accessDays.includes(day)
-      ? form.accessDays.filter((value) => value !== day)
-      : [...form.accessDays, day].sort((left, right) => left - right);
-    setForm({ ...form, accessDays: nextDays });
-  }
 
   function openCreateModal() {
     setMutationError("");
@@ -316,39 +310,9 @@ export function KeysPage({ isAdmin, huaweiCallback }: { isAdmin: boolean; huawei
                 <span className="field-label section-title"><CalendarClock size={16} /> Access schedule</span>
                 <label className="toggle-row"><input type="checkbox" checked={form.accessSchedule} onChange={(e) => setForm({ ...form, accessSchedule: e.target.checked })} /> <span>Restrict access by schedule</span></label>
                 {form.accessSchedule ? (
-                  <>
-                    <div className="config-grid schedule-grid">
-                      <label>Access timezone
-                        <select value={form.accessTimezone} onChange={(e) => setForm({ ...form, accessTimezone: e.target.value })}>
-                          {timezones.map((timezone) => <option key={timezone} value={timezone}>{timezone}</option>)}
-                        </select>
-                      </label>
-                      <label className="toggle-row"><input type="checkbox" checked={form.accessHours} onChange={(e) => setForm({ ...form, accessHours: e.target.checked })} /> <span>Limit daily hours</span></label>
-                    </div>
-                    <div>
-                      <span className="field-label">Allowed days</span>
-                      <div className="weekday-checks">
-                        {weekDays.map((day) => (
-                          <label className="weekday-check" key={day.value}>
-                            <input type="checkbox" checked={form.accessDays.includes(day.value)} onChange={() => toggleAccessDay(day.value)} />
-                            <span>{day.label}</span>
-                          </label>
-                        ))}
-                      </div>
-                      {scheduleInvalid ? <p className="field-note danger-note">Select at least one allowed day.</p> : null}
-                    </div>
-                    {form.accessHours ? (
-                      <div className="duration-controls">
-                        <label>Start time<input type="time" value={form.accessStart} onChange={(e) => setForm({ ...form, accessStart: e.target.value })} required /></label>
-                        <label>End time<input type="time" value={form.accessEnd} onChange={(e) => setForm({ ...form, accessEnd: e.target.value })} required /></label>
-                      </div>
-                    ) : (
-                      <p className="field-note compact">Allowed days are available for the full day.</p>
-                    )}
-                  </>
-                ) : (
-                  <p className="field-note compact">This key can be used at any time.</p>
-                )}
+                  <AccessWindows rules={form.accessRules} timezone={form.accessTimezone}
+                    onChange={(accessRules, accessTimezone) => setForm({ ...form, accessRules, accessTimezone })} />
+                ) : <p className="field-note compact">This key can be used at any time.</p>}
               </fieldset>
               <fieldset className="callback-controls" disabled={!huaweiCallback}>
                 <WebSearchControls

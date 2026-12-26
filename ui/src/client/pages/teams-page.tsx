@@ -3,12 +3,12 @@ import { CalendarClock, Pencil, Plus, Power, RefreshCcw, Trash2, Users } from "l
 import type { ModelInfo, PromptPolicy, PromptSkill, SearchTool, TeamRow } from "../../shared/types";
 import { api, messageFor, useResource } from "../api";
 import { EmptyState, Header, ResourceError, Modal, StatusBadge } from "../components";
-import { defaultTeamForm, teamFormFromRow, teamPayload, timezones, weekDays } from "../form-state";
+import { defaultTeamForm, teamFormFromRow, teamPayload, accessRuleError } from "../form-state";
 import { ImageAnalysisControls } from "../image-analysis-controls";
 import type { DurationUnit, TeamFormState } from "../types";
 import { currency } from "../utils";
 import { WebSearchControls } from "../web-search-controls";
-import { AssignmentField, CallbackSettingsNote } from "./keys-teams-fields";
+import { AccessWindows, AssignmentField, CallbackSettingsNote } from "./keys-teams-fields";
 
 export function TeamsPage({ huaweiCallback }: { huaweiCallback: boolean }) {
   const [mutationError, setMutationError] = useState("");
@@ -28,7 +28,7 @@ export function TeamsPage({ huaweiCallback }: { huaweiCallback: boolean }) {
   const [saving, setSaving] = useState(false);
   const [togglingTeam, setTogglingTeam] = useState("");
   const [form, setForm] = useState<TeamFormState>(defaultTeamForm);
-  const scheduleInvalid = huaweiCallback && form.accessSchedule && form.accessDays.length === 0;
+  const scheduleInvalid = huaweiCallback && form.accessSchedule && form.accessRules.some(rule => accessRuleError(rule));
 
   const assignmentsPending = policiesResource.loading || skillsResource.loading;
   const assignmentsError = huaweiCallback && (policiesResource.error || skillsResource.error);
@@ -36,7 +36,7 @@ export function TeamsPage({ huaweiCallback }: { huaweiCallback: boolean }) {
 
   async function submitTeam(event: React.FormEvent) {
     event.preventDefault();
-    if (saving) return;
+    if (saving || scheduleInvalid) return;
     setMutationError("");
     setSaving(true);
     try {
@@ -104,12 +104,6 @@ export function TeamsPage({ huaweiCallback }: { huaweiCallback: boolean }) {
     setForm(defaultTeamForm);
   }
 
-  function toggleTeamAccessDay(day: number) {
-    const nextDays = form.accessDays.includes(day)
-      ? form.accessDays.filter((value) => value !== day)
-      : [...form.accessDays, day].sort((left, right) => left - right);
-    setForm({ ...form, accessDays: nextDays });
-  }
 
   return (
     <section className="management-page keys-teams-models">
@@ -179,29 +173,8 @@ export function TeamsPage({ huaweiCallback }: { huaweiCallback: boolean }) {
               <span className="field-label section-title"><CalendarClock size={16} /> Access schedule</span>
               <label className="toggle-row"><input type="checkbox" checked={form.accessSchedule} onChange={(e) => setForm({ ...form, accessSchedule: e.target.checked })} /> <span>Restrict access by schedule</span></label>
               {form.accessSchedule ? (
-                <>
-                  <div className="config-grid schedule-grid">
-                    <label>Access timezone
-                      <select value={form.accessTimezone} onChange={(e) => setForm({ ...form, accessTimezone: e.target.value })}>
-                        {timezones.map((timezone) => <option key={timezone} value={timezone}>{timezone}</option>)}
-                      </select>
-                    </label>
-                    <label className="toggle-row"><input type="checkbox" checked={form.accessHours} onChange={(e) => setForm({ ...form, accessHours: e.target.checked })} /> <span>Limit daily hours</span></label>
-                  </div>
-                  <div>
-                    <span className="field-label">Allowed days</span>
-                    <div className="weekday-checks">
-                      {weekDays.map((day) => (
-                        <label className="weekday-check" key={day.value}>
-                          <input type="checkbox" checked={form.accessDays.includes(day.value)} onChange={() => toggleTeamAccessDay(day.value)} />
-                          <span>{day.label}</span>
-                        </label>
-                      ))}
-                    </div>
-                    {scheduleInvalid ? <p className="field-note danger-note">Select at least one allowed day.</p> : null}
-                  </div>
-                  {form.accessHours ? <div className="duration-controls"><label>Start time<input type="time" value={form.accessStart} onChange={(e) => setForm({ ...form, accessStart: e.target.value })} required /></label><label>End time<input type="time" value={form.accessEnd} onChange={(e) => setForm({ ...form, accessEnd: e.target.value })} required /></label></div> : <p className="field-note compact">Allowed days are available for the full day.</p>}
-                </>
+                <AccessWindows rules={form.accessRules} timezone={form.accessTimezone}
+                  onChange={(accessRules, accessTimezone) => setForm({ ...form, accessRules, accessTimezone })} />
               ) : <p className="field-note compact">This team can be used at any time.</p>}
             </fieldset>
             <fieldset className="callback-controls" disabled={!huaweiCallback}>

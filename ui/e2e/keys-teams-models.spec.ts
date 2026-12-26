@@ -16,6 +16,7 @@ const exampleModel = {
 
 test.beforeEach(async ({ page }, testInfo) => {
   await page.setViewportSize(testInfo.project.name === "mobile" ? { width: 390, height: 844 } : { width: 1440, height: 900 });
+  await page.route("**/api/config", route => route.fulfill({ json: {} }));
   await page.route("**/api/session", (route) => route.fulfill({ json: { userId: "fixture-admin", userRole: "proxy_admin" } }));
   await page.route("**/api/capabilities", (route) => route.fulfill({ json: { huaweiCallback: "active" } }));
   await page.route("**/api/teams", (route) => route.fulfill({ json: { teams: [{ team_id: exampleKey.team_id, team_alias: exampleKey.team_alias, rpm_limit: 31 }] } }));
@@ -211,9 +212,9 @@ test("models format prices and limits and identify the OpenRouter preset", async
   const dialog = page.getByRole("dialog", { name: "Add OpenRouter model" });
   await expect(dialog.getByLabel("LiteLLM provider")).toHaveValue("openrouter");
   await dialog.getByLabel("Use pricing ranges").check();
-  await dialog.getByRole("button", { name: "Add range" }).click();
-  await expect(dialog.getByLabel("Range 3 from tokens")).toHaveValue("1000001");
-  await expect(dialog.getByLabel("Range 3 to tokens")).toHaveValue("");
+  await dialog.getByRole("button", { name: "Add input range" }).click();
+  await expect(dialog.getByLabel("Input range 3 from tokens")).toHaveValue("1000001");
+  await expect(dialog.getByLabel("Input range 3 to tokens")).toHaveValue("");
   await expectDialogFits(page, dialog, dialog.getByRole("button", { name: "Add OpenRouter model" }));
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(add).toBeFocused();
@@ -250,4 +251,55 @@ test("assignment data loads before edits can replace existing assignments", asyn
   await dialog.getByRole("button", { name: "Save changes" }).click();
   await expect(dialog).toBeHidden();
   expect(savedPolicies).toEqual([policy.id]);
+});
+
+test("a second access window requires days and supports overnight hours", async ({ page }) => {
+  await page.route("**/api/keys**", route => route.fulfill({ json: route.request().method() === "POST"
+    ? { key: "sk-fixture" } : { keys: [], total_count: 0, total_pages: 1 } }));
+  await page.goto("/keys");
+  await page.getByRole("button", { name: "Create key" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Create key" });
+  const save = dialog.getByRole("button", { name: "Create key" });
+  await dialog.getByLabel("Alias").fill("Windows");
+  await dialog.getByLabel("Restrict access by schedule").check();
+  await dialog.getByRole("button", { name: "Add access window" }).click();
+  await expect(save).toBeDisabled();
+  const second = dialog.getByRole("group", { name: "Access window 2" });
+  await second.getByLabel("Sat").check();
+  await second.getByLabel("Start time").fill("21:00");
+  await second.getByLabel("End time").fill("21:00");
+  await expect(save).toBeDisabled();
+  await second.getByLabel("End time").fill("05:00");
+  await expectDialogFits(page, dialog, save);
+  const sent = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/api/keys"));
+  await save.click();
+  expect((await sent).postDataJSON().metadata.huawei_time_access.rules).toEqual([
+    { days: [1, 2, 3, 4, 5] }, { days: [6], start: "21:00", end: "05:00" }
+  ]);
+});
+
+test("changing the output price preserves independent input boundaries", async ({ page }) => {
+  const input = [{ start: 0, end: 99, tokenPriceUsdPerMillion: 1 }];
+  const output = [{ start: 0, end: 19, tokenPriceUsdPerMillion: 2 }, { start: 20, end: 99, tokenPriceUsdPerMillion: 3 }];
+  const model = { ...exampleModel, model_info: { ...exampleModel.model_info,
+    huawei_maas: { id: "example", tiered_pricing: true, pricing: { input, output } } } };
+  await page.route("**/api/models", route => route.fulfill({ json: { data: [model] } }));
+  await page.route("**/api/models/fixture-model-id", route => route.fulfill({ json: {} }));
+  await page.goto("/models");
+  await page.getByRole("button", { name: "Edit model" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Edit model" });
+  const save = dialog.getByRole("button", { name: "Save changes" });
+  await expect(dialog.getByLabel("Output range 1 to tokens")).toHaveValue("19");
+  await dialog.getByLabel("Output range 2 from tokens").fill("22");
+  await save.click();
+  await expect(dialog.getByRole("alert")).toContainText("must start at 20");
+  await dialog.getByLabel("Output range 2 from tokens").fill("20");
+  await dialog.getByLabel("Range 2 output USD per 1M").fill("4");
+  const sent = page.waitForRequest(r => r.method() === "PATCH");
+  await save.click();
+  const saved = (await sent).postDataJSON().model_info;
+  expect(saved.input_cost_per_token).toBe(exampleModel.model_info.input_cost_per_token);
+  expect(saved.huawei_maas.pricing).toEqual({
+    input, output: [output[0], { ...output[1], tokenPriceUsdPerMillion: 4 }]
+  });
 });

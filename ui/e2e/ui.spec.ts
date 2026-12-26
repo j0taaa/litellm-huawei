@@ -472,8 +472,8 @@ test("navigate main MaaS UI pages", async ({ page }) => {
   await page.getByLabel("Input USD / 1M").fill("1.5");
   await page.getByLabel("Output USD / 1M").fill("2.5");
   await page.getByLabel("Use pricing ranges").check();
-  await expect(page.getByLabel("Range 1 from tokens")).toHaveValue("0");
-  await expect(page.getByLabel("Range 1 to tokens")).toHaveValue("31999");
+  await expect(page.getByLabel("Input range 1 from tokens")).toHaveValue("0");
+  await expect(page.getByLabel("Input range 1 to tokens")).toHaveValue("31999");
   await expect(page.getByLabel("Range 1 input USD per 1M")).toHaveValue("1.5");
   await expect(page.getByLabel("Range 1 output USD per 1M")).toHaveValue("2.5");
   await page.getByLabel("Range 2 input USD per 1M").fill("2");

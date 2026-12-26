@@ -34,8 +34,7 @@ export function ModelsPage() {
       custom_llm_provider: "openrouter",
       api_base: "https://openrouter.ai/api/v1",
       api_key: "os.environ/OPENROUTER_API_KEY",
-      supports_vision: true,
-      pricing_ranges: defaultPricingRanges()
+      supports_vision: true
     });
     setModelDialog("Add OpenRouter model");
   }
@@ -54,38 +53,13 @@ export function ModelsPage() {
     setForm(defaultModelForm);
   }
 
-  function updatePricingRange(index: number, patch: Partial<PricingRangeForm>) {
-    setForm((current) => ({
-      ...current,
-      pricing_ranges: current.pricing_ranges.map((range, rangeIndex) => rangeIndex === index ? { ...range, ...patch } : range)
-    }));
-  }
-
-  function addPricingRange() {
-    setForm((current) => {
-      const previous = current.pricing_ranges.at(-1);
-      const nextStart = previous?.end && Number.isFinite(Number(previous.end)) ? String(Number(previous.end) + 1) : "";
-      return {
-        ...current,
-        pricing_ranges: [...current.pricing_ranges, { start: nextStart, end: "", input_cost_per_million: "", output_cost_per_million: "" }]
-      };
-    });
-  }
-
-  function removePricingRange(index: number) {
-    setForm((current) => ({
-      ...current,
-      pricing_ranges: current.pricing_ranges.filter((_range, rangeIndex) => rangeIndex !== index)
-    }));
-  }
-
   async function saveModel(event: React.FormEvent) {
     event.preventDefault();
     if (saving) return;
     setMutationError("");
     setSaving(true);
-    const payload = modelPayload(form, editingModel);
     try {
+      const payload = modelPayload(form, editingModel);
       if (editingModel?.model_info?.id) {
         await api(`/api/models/${encodeURIComponent(editingModel.model_info.id)}`, { method: "PATCH", body: payload });
       } else {
@@ -159,8 +133,8 @@ export function ModelsPage() {
               <div className="config-grid model-limits">
                 <label>Max input tokens<input type="number" min="1" step="1" value={form.max_input_tokens} onChange={(e) => setForm({ ...form, max_input_tokens: e.target.value })} /></label>
                 <label>Max output tokens<input type="number" min="1" step="1" value={form.max_output_tokens} onChange={(e) => setForm({ ...form, max_output_tokens: e.target.value })} /></label>
-                <label>Input USD / 1M<input type="number" min="0" step="0.000001" value={form.input_cost_per_million} onChange={(e) => setForm({ ...form, input_cost_per_million: e.target.value })} /></label>
-                <label>Output USD / 1M<input type="number" min="0" step="0.000001" value={form.output_cost_per_million} onChange={(e) => setForm({ ...form, output_cost_per_million: e.target.value })} /></label>
+                <label>Input USD / 1M<input disabled={form.tiered_pricing} type="number" min="0" step="any" value={form.input_cost_per_million} onChange={(e) => setForm({ ...form, input_cost_per_million: e.target.value })} /></label>
+                <label>Output USD / 1M<input disabled={form.tiered_pricing} type="number" min="0" step="any" value={form.output_cost_per_million} onChange={(e) => setForm({ ...form, output_cost_per_million: e.target.value })} /></label>
               </div>
               <label className="toggle-row">
                 <input
@@ -169,9 +143,9 @@ export function ModelsPage() {
                   onChange={(event) => setForm({
                     ...form,
                     tiered_pricing: event.target.checked,
-                    pricing_ranges: event.target.checked && !form.tiered_pricing
-                      ? defaultPricingRanges(form.input_cost_per_million, form.output_cost_per_million)
-                      : form.pricing_ranges.length ? form.pricing_ranges : defaultPricingRanges()
+                    pricing_ranges: event.target.checked && !form.pricing_ranges.input.length && !form.pricing_ranges.output.length
+                      ? { input: defaultPricingRanges(form.input_cost_per_million), output: defaultPricingRanges(form.output_cost_per_million) }
+                      : form.pricing_ranges
                   })}
                 />
                 Use pricing ranges
@@ -179,16 +153,12 @@ export function ModelsPage() {
               {form.tiered_pricing ? (
                 <div className="pricing-ranges">
                   <p className="field-note">LiteLLM uses the first range as the base rate. Additional ranges are for display. When active, the Huawei callback bills Huawei MaaS using catalog rates.</p>
-                  {form.pricing_ranges.map((range, index) => (
-                    <div className="pricing-range" key={index}>
-                      <label>From tokens<input aria-label={`Range ${index + 1} from tokens`} type="number" min="0" step="1" value={range.start} onChange={(e) => updatePricingRange(index, { start: e.target.value })} required /></label>
-                      <label>To tokens<input aria-label={`Range ${index + 1} to tokens`} type="number" min="1" step="1" value={range.end} onChange={(e) => updatePricingRange(index, { end: e.target.value })} required /></label>
-                      <label>Input USD / 1M<input aria-label={`Range ${index + 1} input USD per 1M`} type="number" min="0" step="0.000001" value={range.input_cost_per_million} onChange={(e) => updatePricingRange(index, { input_cost_per_million: e.target.value })} required /></label>
-                      <label>Output USD / 1M<input aria-label={`Range ${index + 1} output USD per 1M`} type="number" min="0" step="0.000001" value={range.output_cost_per_million} onChange={(e) => updatePricingRange(index, { output_cost_per_million: e.target.value })} required /></label>
-                      <button type="button" className="icon danger" aria-label={`Remove pricing range ${index + 1}`} title={`Remove pricing range ${index + 1}`} onClick={() => removePricingRange(index)} disabled={form.pricing_ranges.length === 1}><Trash2 size={16} /></button>
-                    </div>
+                  {(["input", "output"] as const).map(direction => (
+                    <PriceRanges key={direction} direction={direction} ranges={form.pricing_ranges[direction]}
+                      onChange={ranges => setForm(current => ({
+                        ...current, pricing_ranges: { ...current.pricing_ranges, [direction]: ranges }
+                      }))} />
                   ))}
-                  <button type="button" className="secondary pricing-add" onClick={addPricingRange}><Plus size={16} /> Add range</button>
                 </div>
               ) : null}
             </fieldset>
@@ -200,6 +170,36 @@ export function ModelsPage() {
         <ModelsTable models={models} busy={syncing || deleting} onEdit={openEditModel} onDelete={deleteModel} />
       )}
     </section>
+  );
+}
+
+function PriceRanges({ direction, ranges, onChange }: {
+  direction: "input" | "output";
+  ranges: PricingRangeForm[];
+  onChange: (ranges: PricingRangeForm[]) => void;
+}) {
+  const title = direction === "input" ? "Input" : "Output";
+  const update = (index: number, patch: Partial<PricingRangeForm>) =>
+    onChange(ranges.map((row, i) => i === index ? { ...row, ...patch } : row));
+  const add = () => {
+    const end = ranges.at(-1)?.end;
+    onChange([...ranges, { start: end ? String(Number(end) + 1) : ranges.length ? "" : "0", end: "", price: "" }]);
+  };
+  return (
+    <div className="pricing-ranges" role="group" aria-label={`${title} ranges`}>
+      <div className="model-access-header">
+        <span className="field-label">{title} tokens</span>
+        <button type="button" className="text-action" onClick={add}><Plus size={15} /> Add {direction} range</button>
+      </div>
+      {ranges.map((range, index) => (
+        <div className="pricing-range" key={index}>
+          <label>From tokens<input aria-label={`${title} range ${index + 1} from tokens`} type="number" min="0" step="1" value={range.start} onChange={e => update(index, { start: e.target.value })} required /></label>
+          <label>To tokens<input aria-label={`${title} range ${index + 1} to tokens`} type="number" min="0" step="1" value={range.end} onChange={e => update(index, { end: e.target.value })} required /></label>
+          <label>USD / 1M<input aria-label={`Range ${index + 1} ${direction} USD per 1M`} type="number" min="0" step="any" value={range.price} onChange={e => update(index, { price: e.target.value })} required /></label>
+          <button type="button" className="icon danger" aria-label={`Remove ${direction} range ${index + 1}`} onClick={() => onChange(ranges.filter((_, i) => i !== index))} disabled={ranges.length === 1}><Trash2 size={16} /></button>
+        </div>
+      ))}
+    </div>
   );
 }
 

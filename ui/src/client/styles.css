@@ -441,7 +441,7 @@ td:has(.row-actions) {
 
 .pricing-range {
   display: grid;
-  grid-template-columns: repeat(4, minmax(110px, 1fr)) auto;
+  grid-template-columns: repeat(3, minmax(110px, 1fr)) auto;
   gap: 10px;
   align-items: end;
   padding: 10px;
@@ -1003,7 +1003,7 @@ body:has(.management-dialog.keys-teams-models[open]) { overflow: hidden; }
 .management-form .callback-controls .config-grid { grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); }
 .management-form .model-check span { white-space: normal; }
 .management-form .model-access-header, .management-form .model-actions { flex-wrap: wrap; }
-.management-form .pricing-range { grid-template-columns: repeat(4, minmax(0, 1fr)) auto; }
+.management-form .pricing-range { grid-template-columns: repeat(3, minmax(0, 1fr)) auto; }
 .management-form .text-action:disabled { opacity: 0.5; text-decoration: none; }
 .management-form .model-access > .error { margin-top: 8px; }
 .key-result > p, .key-result .secret { margin: 0; }

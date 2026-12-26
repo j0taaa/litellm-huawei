@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { teamFormFromRow, teamPayload, keyFormFromRow, keyPayload, modelFormFromInfo, modelPayload } from "../src/client/form-state";
+import { accessRuleError, teamFormFromRow, teamPayload, keyFormFromRow, keyPayload, modelFormFromInfo, modelPayload } from "../src/client/form-state";
 
 it("keeps model aliases and only submits new model credentials when supplied", () => {
   const existing = {
@@ -69,4 +69,49 @@ it("keeps independent output tier boundaries after a display name change", () =>
   const existing = { model_name: "test", model_info: { huawei_maas: { tiered_pricing: true, pricing } } };
   const form = { ...modelFormFromInfo(existing), display_name: "new" };
   expect(modelPayload(form, existing)).toMatchObject({ model_info: { huawei_maas: { pricing } } });
+});
+
+it("edits one output tier without changing input, cached or off-peak pricing", () => {
+  const rate = { start: 0, end: 100, tokenPriceUsdPerMillion: 1 };
+  const pricing = { input: [rate], output: [{ ...rate, end: 3 }, { ...rate, start: 4 }],
+    cachedInput: [rate], offPeak: { startHour: 21, endHour: 6, utcOffsetHours: 8, input: [rate], output: [rate], cachedInput: [rate] } };
+  const existing = { model_name: "test", model_info: { huawei_maas: { id: "test", currency: "USD", name: "Test", tiered_pricing: true, pricing } } };
+  const form = modelFormFromInfo(existing);
+  form.pricing_ranges.output[0].price = "0.03";
+  const updated = modelPayload(form, existing);
+  expect(updated).toMatchObject({ model_info: { input_cost_per_token: 0.000001, output_cost_per_token: 0.00000003,
+    huawei_maas: { pricing: { ...pricing, output: [{ ...rate, end: 3, tokenPriceUsdPerMillion: 0.03 }, pricing.output[1]] } } } });
+  expect(pricing.output[0].tokenPriceUsdPerMillion).toBe(1);
+  form.pricing_ranges.output[1].start = "5";
+  expect(() => modelPayload(form, existing)).toThrow("Output range 2 must start at 4");
+  form.pricing_ranges.output[1].start = "3";
+  expect(() => modelPayload(form, existing)).toThrow("Output range 2 must start at 4");
+  form.pricing_ranges.input[0].price = "";
+  expect(() => modelPayload(form, existing)).toThrow("input range 1");
+});
+
+it("edits and removes independent access windows in key and team forms", () => {
+  const rules = [{ days: [1, 2] }, { days: [5], start: "21:30", end: "05:00" }];
+  const metadata = { huawei_time_access: { timezone: "Asia/Kolkata", rules } };
+  const key = keyFormFromRow({ metadata });
+  const team = teamFormFromRow({ metadata, team_id: "demo" });
+  expect(accessRuleError(key.accessRules[1])).toBe("");
+  expect(accessRuleError({ days: [] })).toMatch(/day/);
+  expect(accessRuleError({ days: [2], start: "09:00", end: "09:00" })).toMatch(/different/);
+  expect(accessRuleError({ days: [2], start: "09:00" })).toMatch(/both/);
+  key.accessRules[1].end = "06:00";
+  team.accessRules.shift();
+  expect(keyPayload(key, "edit")).toMatchObject({ metadata: { huawei_time_access: {
+    timezone: "Asia/Kolkata", rules: [rules[0], { ...rules[1], end: "06:00" }]
+  } } });
+  expect(teamPayload(team, true)).toMatchObject({ metadata: { huawei_time_access: {
+    timezone: "Asia/Kolkata", rules: [rules[1]]
+  } } });
+});
+
+it("does not round unchanged base prices on a display edit", () => {
+  const model_info = { input_cost_per_token: 1.23456789e-8, output_cost_per_token: 3.21987654e-8 };
+  const existing = { model_name: "tiny", model_info };
+  const form = modelFormFromInfo(existing);
+  expect(modelPayload({ ...form, display_name: "New label" }, existing)).toMatchObject({ model_info });
 });

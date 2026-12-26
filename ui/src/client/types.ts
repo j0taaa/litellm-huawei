@@ -14,6 +14,8 @@ export type WebSearchFormState = {
   maxQueries: number;
 };
 
+export type AccessRule = { days: number[]; start?: string; end?: string };
+
 export type KeyFormState = {
   key_alias: string;
   team_id: string;
@@ -29,13 +31,9 @@ export type KeyFormState = {
   tokenBudgetReset: boolean;
   tokenBudgetResetAmount: number;
   tokenBudgetResetUnit: DurationUnit | "s";
-  additionalAccessRules?: unknown[];
+  accessRules: AccessRule[];
   accessSchedule: boolean;
   accessTimezone: string;
-  accessDays: number[];
-  accessHours: boolean;
-  accessStart: string;
-  accessEnd: string;
   blocked: boolean;
   expires: boolean;
   durationAmount: number;
@@ -63,13 +61,9 @@ export type TeamFormState = {
   tokenBudgetReset: boolean;
   tokenBudgetResetAmount: number;
   tokenBudgetResetUnit: DurationUnit | "s";
-  additionalAccessRules?: unknown[];
+  accessRules: AccessRule[];
   accessSchedule: boolean;
   accessTimezone: string;
-  accessDays: number[];
-  accessHours: boolean;
-  accessStart: string;
-  accessEnd: string;
   blocked: boolean;
   models: string[];
   policyIds: string[];
@@ -93,14 +87,13 @@ export type ModelFormState = {
   output_cost_per_million: string;
   tiered_pricing: boolean;
   supports_vision: boolean;
-  pricing_ranges: PricingRangeForm[];
+  pricing_ranges: Record<'input' | 'output', PricingRangeForm[]>;
 };
 
 export type PricingRangeForm = {
   start: string;
   end: string;
-  input_cost_per_million: string;
-  output_cost_per_million: string;
+  price: string;
 };
 
 export type PolicyFormState = {

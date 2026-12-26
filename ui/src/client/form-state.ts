@@ -1,5 +1,5 @@
 import type { ApiKeyListRow, ApiKeyRow, ModelInfo, PromptPolicy, PromptPolicyRule, PromptSkill, TeamRow } from "../shared/types";
-import type { DurationUnit, KeyFormState, ModelFormState, PolicyFormState, PricingRangeForm, SkillFormState, TeamFormState, WebSearchFormState } from "./types";
+import type { AccessRule, DurationUnit, KeyFormState, ModelFormState, PolicyFormState, PricingRangeForm, SkillFormState, TeamFormState, WebSearchFormState } from "./types";
 import { clean, costPerMillionString, objectField, stringField } from "./utils";
 
 export const weekDays = [
@@ -52,10 +52,7 @@ export const defaultKeyForm: KeyFormState = {
   tokenBudgetResetUnit: "d",
   accessSchedule: false,
   accessTimezone: "America/Sao_Paulo",
-  accessDays: [1, 2, 3, 4, 5],
-  accessHours: false,
-  accessStart: "09:00",
-  accessEnd: "17:00",
+  accessRules: [{ days: [1, 2, 3, 4, 5] }],
   blocked: false,
   expires: false,
   durationAmount: 30,
@@ -85,10 +82,7 @@ export const defaultTeamForm: TeamFormState = {
   tokenBudgetResetUnit: "d",
   accessSchedule: false,
   accessTimezone: "America/Sao_Paulo",
-  accessDays: [1, 2, 3, 4, 5],
-  accessHours: false,
-  accessStart: "09:00",
-  accessEnd: "17:00",
+  accessRules: [{ days: [1, 2, 3, 4, 5] }],
   blocked: false,
   models: [],
   policyIds: [],
@@ -140,7 +134,7 @@ export const defaultModelForm: ModelFormState = {
   output_cost_per_million: "",
   tiered_pricing: false,
   supports_vision: false,
-  pricing_ranges: defaultPricingRanges()
+  pricing_ranges: { input: [], output: [] }
 };
 
 export function policyFormFromPolicy(policy: PromptPolicy): PolicyFormState {
@@ -192,6 +186,24 @@ export function skillPayload(form: SkillFormState): Record<string, unknown> {
   };
 }
 
+function accessRulesFromMetadata(schedule: Record<string, unknown>): AccessRule[] {
+  if (!Object.keys(schedule).length) return [{ days: [1, 2, 3, 4, 5] }];
+  // An invalid stored schedule must never turn into a broad weekday grant.
+  if (!Array.isArray(schedule.rules) || !schedule.rules.length) return [{ days: [] }];
+  return schedule.rules.map(raw => ({
+    days: Array.isArray(raw?.days) ? raw.days.filter((d: unknown) => Number.isInteger(d) && Number(d) >= 1 && Number(d) <= 7) : [],
+    ...(raw?.start != null || raw?.end != null ? { start: raw.start ?? "", end: raw.end ?? "" } : {})
+  }));
+}
+
+export function accessRuleError(rule: AccessRule): string {
+  if (!rule.days.length) return "Select at least one allowed day.";
+  if (rule.start === undefined && rule.end === undefined) return "";
+  const time = /^([01]\d|2[0-3]):[0-5]\d$/;
+  if (!time.test(rule.start ?? "") || !time.test(rule.end ?? "")) return "Enter both start and end times.";
+  return rule.start === rule.end ? "Choose different start and end times." : "";
+}
+
 export function sharedLimitMetadata(form: KeyFormState | TeamFormState): Record<string, unknown> {
   return clean({
     huawei_token_budget: form.tokenBudget ? clean({
@@ -201,14 +213,7 @@ export function sharedLimitMetadata(form: KeyFormState | TeamFormState): Record<
     }) : undefined,
     huawei_time_access: form.accessSchedule ? clean({
       timezone: form.accessTimezone,
-      rules: [
-        clean({
-          days: form.accessDays,
-          start: form.accessHours ? form.accessStart : undefined,
-          end: form.accessHours ? form.accessEnd : undefined
-        }),
-        ...(form.additionalAccessRules ?? [])
-      ]
+      rules: form.accessRules
     }) : undefined,
     huawei_web_search: form.webSearch.enabled ? clean({
       enabled: true,
@@ -281,12 +286,8 @@ export function teamFormFromRow(row: TeamRow, policies: PromptPolicy[] = [], ski
   const timeAccess = objectField(metadata, "huawei_time_access");
   const webSearch = webSearchFormFromMetadata(metadata);
   const imageSupport = objectField(metadata, "huawei_image_support");
-  const firstRule = Array.isArray(timeAccess.rules) && timeAccess.rules[0] && typeof timeAccess.rules[0] === "object"
-    ? timeAccess.rules[0] as Record<string, unknown>
-    : {};
   const budgetDuration = parseDurationValue(row.budget_duration);
   const tokenReset = parseTokenReset(stringField(tokenBudget, "reset_duration"));
-  const accessDays = Array.isArray(firstRule.days) ? firstRule.days.filter((day): day is number => typeof day === "number") : defaultTeamForm.accessDays;
   return {
     ...defaultTeamForm,
     team_alias: row.team_alias || "",
@@ -303,12 +304,8 @@ export function teamFormFromRow(row: TeamRow, policies: PromptPolicy[] = [], ski
     tokenBudgetResetAmount: tokenReset.amount,
     tokenBudgetResetUnit: tokenReset.unit,
     accessSchedule: Object.keys(timeAccess).length > 0,
-    additionalAccessRules: Array.isArray(timeAccess.rules) ? timeAccess.rules.slice(1) : [],
+    accessRules: accessRulesFromMetadata(timeAccess),
     accessTimezone: stringField(timeAccess, "timezone") || defaultTeamForm.accessTimezone,
-    accessDays: accessDays.length ? accessDays : defaultTeamForm.accessDays,
-    accessHours: typeof firstRule.start === "string" && typeof firstRule.end === "string",
-    accessStart: typeof firstRule.start === "string" ? firstRule.start : defaultTeamForm.accessStart,
-    accessEnd: typeof firstRule.end === "string" ? firstRule.end : defaultTeamForm.accessEnd,
     blocked: Boolean(row.blocked),
     models: row.models || [],
     policyIds: policies
@@ -330,14 +327,8 @@ export function keyFormFromRow(row: ApiKeyRow, policies: PromptPolicy[] = [], ke
   const timeAccess = objectField(metadata, "huawei_time_access");
   const webSearch = webSearchFormFromMetadata(metadata);
   const imageSupport = objectField(metadata, "huawei_image_support");
-  const firstRule = Array.isArray(timeAccess.rules) && timeAccess.rules[0] && typeof timeAccess.rules[0] === "object"
-    ? timeAccess.rules[0] as Record<string, unknown>
-    : {};
   const budgetDuration = parseDurationValue(row.budget_duration);
   const tokenReset = parseTokenReset(stringField(tokenBudget, "reset_duration"));
-  const accessDays = Array.isArray(firstRule.days) ? firstRule.days.filter((day): day is number => typeof day === "number") : defaultKeyForm.accessDays;
-  const accessStart = typeof firstRule.start === "string" ? firstRule.start : defaultKeyForm.accessStart;
-  const accessEnd = typeof firstRule.end === "string" ? firstRule.end : defaultKeyForm.accessEnd;
   return {
     ...defaultKeyForm,
     expires: Boolean(row.expires),
@@ -358,12 +349,8 @@ export function keyFormFromRow(row: ApiKeyRow, policies: PromptPolicy[] = [], ke
     tokenBudgetResetAmount: tokenReset.amount,
     tokenBudgetResetUnit: tokenReset.unit,
     accessSchedule: Object.keys(timeAccess).length > 0,
-    additionalAccessRules: Array.isArray(timeAccess.rules) ? timeAccess.rules.slice(1) : [],
+    accessRules: accessRulesFromMetadata(timeAccess),
     accessTimezone: stringField(timeAccess, "timezone") || defaultKeyForm.accessTimezone,
-    accessDays: accessDays.length ? accessDays : defaultKeyForm.accessDays,
-    accessHours: typeof firstRule.start === "string" && typeof firstRule.end === "string",
-    accessStart,
-    accessEnd,
     blocked: Boolean(row.blocked),
     models: row.models || [],
     policyIds: policies
@@ -423,7 +410,7 @@ export function parseDurationValue(value: unknown): { amount: number; unit: Dura
 
 export function modelFormFromInfo(model: ModelInfo): ModelFormState {
   const huaweiMaaS = model.model_info?.huawei_maas;
-  const pricingRanges = pricingRangesFromInfo(model);
+
   return {
     model_name: model.model_name,
     upstream_model: model.litellm_params?.model || model.model_info?.key || model.model_name,
@@ -437,37 +424,33 @@ export function modelFormFromInfo(model: ModelInfo): ModelFormState {
     output_cost_per_million: costPerMillionString(model.model_info?.output_cost_per_token),
     tiered_pricing: Boolean(huaweiMaaS?.tiered_pricing),
     supports_vision: Boolean(huaweiMaaS?.supports_vision ?? model.model_info?.supports_vision),
-    pricing_ranges: pricingRanges.length ? pricingRanges : defaultPricingRanges(
-      costPerMillionString(model.model_info?.input_cost_per_token),
-      costPerMillionString(model.model_info?.output_cost_per_token)
-    )
+    pricing_ranges: huaweiMaaS?.tiered_pricing ? {
+      input: pricingRows(huaweiMaaS.pricing?.input),
+      output: pricingRows(huaweiMaaS.pricing?.output)
+    } : { input: [], output: [] }
   };
 }
 
 export function modelPayload(form: ModelFormState, existing: ModelInfo | null): Record<string, unknown> {
-  const pricingRanges = form.tiered_pricing ? normalizedPricingRanges(form.pricing_ranges) : [];
-  const inputCostPerMillion = pricingRanges[0]?.input_cost_per_million || form.input_cost_per_million;
-  const outputCostPerMillion = pricingRanges[0]?.output_cost_per_million || form.output_cost_per_million;
-  const inputCost = inputCostPerMillion ? Number(inputCostPerMillion) / 1_000_000 : undefined;
-  const outputCost = outputCostPerMillion ? Number(outputCostPerMillion) / 1_000_000 : undefined;
+  const huaweiPricing = form.tiered_pricing ? {
+    input: validatePricing(form.pricing_ranges.input, "Input"),
+    output: validatePricing(form.pricing_ranges.output, "Output")
+  } : undefined;
+  function baseCost(direction: "input" | "output") {
+    const info = existing?.model_info;
+    const previous = info?.[`${direction}_cost_per_token`];
+    const first = huaweiPricing?.[direction][0].tokenPriceUsdPerMillion;
+    if (first !== undefined) {
+      if (previous != null && info?.huawei_maas?.tiered_pricing &&
+          info.huawei_maas.pricing?.[direction]?.[0]?.tokenPriceUsdPerMillion === first) return previous;
+      return first / 1_000_000;
+    }
+    const price = form[`${direction}_cost_per_million`];
+    if (!info?.huawei_maas?.tiered_pricing && price === costPerMillionString(previous)) return previous;
+    return price ? Number(price) / 1_000_000 : undefined;
+  }
   const maxInput = form.max_input_tokens ? Number(form.max_input_tokens) : undefined;
   const maxOutput = form.max_output_tokens ? Number(form.max_output_tokens) : undefined;
-  // The editor shares boundaries between directions. Keep independent tiers on unrelated edits.
-  const previous = existing?.model_info?.huawei_maas;
-  const keepPricing = existing && previous?.tiered_pricing &&
-    JSON.stringify(form.pricing_ranges) === JSON.stringify(pricingRangesFromInfo(existing));
-  const huaweiPricing = keepPricing ? previous.pricing : {
-    input: pricingRanges.map((range) => ({
-      start: Number(range.start),
-      end: Number(range.end),
-      tokenPriceUsdPerMillion: Number(range.input_cost_per_million)
-    })),
-    output: pricingRanges.map((range) => ({
-      start: Number(range.start),
-      end: Number(range.end),
-      tokenPriceUsdPerMillion: Number(range.output_cost_per_million)
-    }))
-  };
   const modelInfo = clean({
     ...(existing?.model_info || {}),
     id: existing?.model_info?.id || modelIdForName(form.model_name),
@@ -478,8 +461,8 @@ export function modelPayload(form: ModelFormState, existing: ModelInfo | null): 
     max_tokens: maxOutput,
     max_input_tokens: maxInput,
     max_output_tokens: maxOutput,
-    input_cost_per_token: inputCost,
-    output_cost_per_token: outputCost,
+    input_cost_per_token: baseCost("input"),
+    output_cost_per_token: baseCost("output"),
     huawei_maas: clean({
       ...(existing?.model_info?.huawei_maas || {}),
       id: form.upstream_model,
@@ -512,33 +495,34 @@ export function modelIdForName(modelName: string): string {
   return `custom-${modelName.trim().replace(/[^A-Za-z0-9_-]+/g, "-")}`;
 }
 
-export function defaultPricingRanges(inputCost = "", outputCost = ""): PricingRangeForm[] {
+export function defaultPricingRanges(price: string): PricingRangeForm[] {
   return [
-    { start: "0", end: "31999", input_cost_per_million: inputCost, output_cost_per_million: outputCost },
-    { start: "32000", end: "1000000", input_cost_per_million: "", output_cost_per_million: "" }
+    { start: "0", end: "31999", price },
+    { start: "32000", end: "1000000", price: "" }
   ];
 }
 
-export function pricingRangesFromInfo(model: ModelInfo): PricingRangeForm[] {
-  const input = model.model_info?.huawei_maas?.pricing?.input || [];
-  const output = model.model_info?.huawei_maas?.pricing?.output || [];
-  const count = Math.max(input.length, output.length);
-  return Array.from({ length: count }, (_value, index) => {
-    const inputRange = input[index];
-    const outputRange = output[index];
-    return {
-      start: String(inputRange?.start ?? outputRange?.start ?? ""),
-      end: String(inputRange?.end ?? outputRange?.end ?? ""),
-      input_cost_per_million: inputRange?.tokenPriceUsdPerMillion == null ? "" : String(inputRange.tokenPriceUsdPerMillion),
-      output_cost_per_million: outputRange?.tokenPriceUsdPerMillion == null ? "" : String(outputRange.tokenPriceUsdPerMillion)
-    };
-  }).filter((range) => range.start || range.end || range.input_cost_per_million || range.output_cost_per_million);
+function pricingRows(ranges: { start: number; end: number; tokenPriceUsdPerMillion: number }[] = []) {
+  return ranges.map(range => ({
+    start: String(range.start), end: String(range.end), price: String(range.tokenPriceUsdPerMillion)
+  }));
 }
 
-export function normalizedPricingRanges(ranges: PricingRangeForm[]): PricingRangeForm[] {
-  return ranges
-    .filter((range) => range.start && range.end && range.input_cost_per_million && range.output_cost_per_million)
-    .sort((a, b) => Number(a.start) - Number(b.start));
+function validatePricing(rows: PricingRangeForm[], direction: string) {
+  if (!rows.length) throw new Error(`Add at least one ${direction.toLowerCase()} range.`);
+  let next = 0;
+  return rows.map((row, index) => {
+    const start = Number(row.start), end = Number(row.end), price = Number(row.price);
+    const label = `${direction} range ${index + 1}`;
+    if (!row.start.trim() || !Number.isSafeInteger(start) || start !== next)
+      throw new Error(`${label} must start at ${next} tokens.`);
+    if (!row.end.trim() || !Number.isSafeInteger(end) || end < start)
+      throw new Error(`${label} must end at or above ${start} tokens.`);
+    if (!row.price.trim() || !Number.isFinite(price) || price < 0)
+      throw new Error(`Enter a non-negative price for ${label.toLowerCase()}.`);
+    next = end + 1;
+    return { start, end, tokenPriceUsdPerMillion: price };
+  });
 }
 
 export function normalizeKeyRow(row: ApiKeyListRow): ApiKeyRow {
