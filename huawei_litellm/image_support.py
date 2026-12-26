@@ -5,6 +5,7 @@ import json
 import os
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -35,10 +36,10 @@ async def apply_image_support(
     api_key: str | None = None,
     inspect_text: Callable[[str], str] = str,
 ) -> dict[str, Any]:
-    image_parts = _image_parts(data)
-    if not image_parts:
-        return data
     if supports_vision:
+        return data
+    image_parts = list(iter_image_parts(data))
+    if not image_parts:
         return data
     if config is None or not config.enabled:
         raise ImageSupportError("image_support_not_configured")
@@ -143,7 +144,7 @@ def _remove_images_and_append_analysis(data: dict[str, Any], extracted: str, vis
             if not isinstance(message, dict):
                 continue
             content = message.get("content")
-            if not isinstance(content, list) or not _image_parts({"messages": [message]}):
+            if not isinstance(content, list) or not any(iter_image_parts({"messages": [message]})):
                 continue
             text = "\n".join(part["text"] for part in content if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str))
             message["content"] = text
@@ -158,11 +159,10 @@ def _remove_images_and_append_analysis(data: dict[str, Any], extracted: str, vis
     metadata["huawei_image_extraction"] = {"extracted": True, "model": vision_model}
 
 
-def _image_parts(data: dict[str, Any]) -> list[dict[str, Any]]:
-    parts: list[dict[str, Any]] = []
+def iter_image_parts(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
     messages = data.get("messages")
     if not isinstance(messages, list):
-        return parts
+        return
     for message in messages:
         if not isinstance(message, dict):
             continue
@@ -171,8 +171,7 @@ def _image_parts(data: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         for part in content:
             if isinstance(part, dict) and part.get("type") == "image_url" and isinstance(part.get("image_url"), (dict, str)):
-                parts.append(part)
-    return parts
+                yield part
 
 
 def _user_text_values(data: dict[str, Any]) -> list[str]:

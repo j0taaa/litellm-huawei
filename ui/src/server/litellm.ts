@@ -58,7 +58,7 @@ export class LiteLLMClient {
       );
       const keys = arrayFrom(response, "keys", "data");
       yield keys;
-      if (page >= (response.total_pages ?? Infinity) || keys.length < 100) return;
+      if (response.total_pages == null ? keys.length < 100 : page >= response.total_pages) return;
     }
   }
 }

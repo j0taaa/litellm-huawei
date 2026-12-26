@@ -36,17 +36,17 @@ describe("LiteLLMClient", () => {
       .rejects.toMatchObject({ statusCode: 403, message: "ModelArts.81004 model service not enabled" });
   });
 
-  it("walks every page without processing truncated lists as a complete key set", async () => {
+  it.each([100, 2])("honors total_pages after a page of %i keys", async (size) => {
     const fetchMock = vi.fn(async (url: string) => {
       const page = Number(new URL(url).searchParams.get("page"));
-      const keys = Array.from({ length: page === 1 ? 100 : 8 }, (_, i) => ({ token: `${page}-${i}` }));
+      const keys = Array.from({ length: page === 1 ? size : 8 }, (_, i) => ({ token: `${page}-${i}` }));
       return new Response(JSON.stringify({ keys, total_pages: 2 }));
     });
     vi.stubGlobal("fetch", fetchMock);
 
     const pages = [];
     for await (const keys of new LiteLLMClient("http://litellm").keyPages("mock-key")) pages.push(keys.length);
-    expect(pages).toEqual([100, 8]);
+    expect(pages).toEqual([size, 8]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 

@@ -61,6 +61,31 @@ def test_trigger_mode_appends_results_and_removes_trigger(monkeypatch, bucket):
     assert result[bucket]["huawei_web_search"]["queries"] == ["Huawei MaaS latest models"]
 
 
+def test_search_deduplicates_only_identical_inspected_queries_within_limit(monkeypatch):
+    calls = []
+
+    async def plan(**kwargs):
+        return {"should_search": True, "queries": [" News ", "News", "news", "alias", "outside limit"]}
+
+    async def search(*, query, **kwargs):
+        calls.append(query)
+        return {"results": [{"title": f"Result for {query}"}]}
+
+    monkeypatch.setattr(web_search, "_plan_search", plan)
+    monkeypatch.setattr(web_search, "_run_search", search)
+    for _ in range(2):
+        data = {"model": "fixture", "messages": [{"role": "user", "content": "[SEARCH] test"}]}
+        result = run(apply_web_search(
+            data, team_metadata=None, key_metadata=config(max_queries=4), api_key="fixture",
+            inspect_text=lambda text: "news" if text == "alias" else text,
+        ))
+        metadata = result["metadata"]["huawei_web_search"]
+        assert metadata["queries"] == ["News", "news"]
+        assert metadata["result_count"] == 2
+        assert result["messages"][0]["content"].count("Result for") == 2
+    assert calls == ["News", "news", "News", "news"]
+
+
 def test_automatic_mode_skips_when_planner_says_no(monkeypatch):
     async def plan(**kwargs):
         return {"should_search": False, "queries": [], "reason": "stable_knowledge"}

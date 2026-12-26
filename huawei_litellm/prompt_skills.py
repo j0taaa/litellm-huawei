@@ -34,6 +34,9 @@ def apply_prompt_skills(data: dict[str, Any], metadata: dict[str, Any] | None) -
         elif isinstance(data.get("input"), str):
             data["input"] = f"{data['input']}\n\n{instruction}"
 
+        else:
+            return data
+
     request_metadata = proxy_metadata(data)
     request_metadata["huawei_prompt_skills_applied"] = [
         {"id": skill.id, "name": skill.name, "source": skill.source} for skill in skills
@@ -77,7 +80,7 @@ class _TextTarget:
 
 def _user_text_targets(data: dict[str, Any]) -> list[_TextTarget]:
     targets: list[_TextTarget] = []
-    messages = data.get("messages")
+    messages = data.get("messages", data.get("input"))
     if isinstance(messages, list):
         for message in messages:
             if not isinstance(message, dict) or message.get("role") != "user":
@@ -87,7 +90,7 @@ def _user_text_targets(data: dict[str, Any]) -> list[_TextTarget]:
                 targets.append(_TextTarget(lambda message=message: message["content"], lambda value, message=message: message.__setitem__("content", value)))
             elif isinstance(content, list):
                 for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    if isinstance(part, dict) and part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str):
                         targets.append(_TextTarget(lambda part=part: part["text"], lambda value, part=part: part.__setitem__("text", value)))
 
     for key in ("prompt", "input"):

@@ -21,7 +21,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import huawei_proxy_transport
 from huawei_proxy_transport import authenticated_bearer, is_internal_helper, proxy_metadata, proxy_secret, strip_reserved_metadata
 from huawei_litellm.pricing import find_model, model_cost_usd
-from huawei_litellm.image_support import DEFAULT_EXTRACTION_PROMPT, ImageSupportConfig, ImageSupportError, apply_image_support, image_support_config_from_row
+from huawei_litellm.image_support import (
+    DEFAULT_EXTRACTION_PROMPT, ImageSupportConfig, ImageSupportError,
+    apply_image_support, image_support_config_from_row, iter_image_parts,
+)
 from huawei_litellm.prompt_policies import PromptPolicyBlocked, apply_prompt_policies, apply_helper_text_policies
 from huawei_litellm.prompt_skills import apply_prompt_skills
 from huawei_litellm.time_access import is_time_access_allowed, time_access_from_metadata
@@ -142,12 +145,15 @@ class HuaweiMaaSCostLogger(CustomLogger):
             return apply_helper_text_policies(value, auth_metadata)
 
         image_support_metadata = _image_support_metadata(team_metadata, auth_metadata)
-        if image_support_metadata:
+        if image_support_metadata and any(iter_image_parts(data)):
             try:
+                supports_vision = await self._model_supports_vision(_request_model_id(data))
                 data = await apply_image_support(
                     data,
-                    config=_image_support_config_for_metadata(await self._image_support_config(), image_support_metadata),
-                    supports_vision=await self._model_supports_vision(_request_model_id(data)),
+                    config=None if supports_vision else _image_support_config_for_metadata(
+                        await self._image_support_config(), image_support_metadata,
+                    ),
+                    supports_vision=supports_vision,
                     api_key=request_api_key,
                     inspect_text=inspect_text,
                 )

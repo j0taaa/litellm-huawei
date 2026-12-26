@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 import types
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -197,6 +198,28 @@ def test_prompt_skills_are_appended_before_request(monkeypatch):
 
     assert "Available built-in skills" in data["messages"][0]["content"]
     assert data["metadata"]["huawei_prompt_skills_applied"][0]["id"] == "skill-exa"
+
+
+@pytest.mark.parametrize("content", [
+    "plain text",
+    [{"type": "text", "text": "plain text"}, {"type": "image_url", "image_url": None}],
+    [{"type": "image_url", "image_url": "fixture"}],
+])
+def test_image_lookups_only_when_needed(monkeypatch, content):
+    logger = logger_with_team(monkeypatch, {"huawei_image_support": {"enabled": True}})
+    vision = AsyncMock(return_value=True)
+    settings = AsyncMock(return_value=None)
+    monkeypatch.setattr(logger, "_model_supports_vision", vision)
+    monkeypatch.setattr(logger, "_image_support_config", settings)
+    data = {"model": "native", "messages": [{"role": "user", "content": content}]}
+    result = run(logger.async_pre_call_hook({"team_id": "team-a"}, None, data, "chat"))
+
+    assert result["messages"][0]["content"] == content
+    settings.assert_not_awaited()
+    if isinstance(content, list) and content[0]["type"] == "image_url":
+        vision.assert_awaited_once_with("native")
+    else:
+        vision.assert_not_awaited()
 
 
 def test_image_request_to_text_only_model_is_transformed_when_key_enabled(monkeypatch):

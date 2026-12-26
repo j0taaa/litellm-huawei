@@ -212,7 +212,7 @@ after backing up any state you want to retain.
 For an existing Compose proxy on 1.112.1, the following change replaces only
 its image and adds the Huawei callback assets. Schedule the proxy restart.
 Keep its existing `LITELLM_MASTER_KEY` and `LITELLM_SALT_KEY` exactly as they
-are, including an unset salt key. Keep your existing config, model list,
+are. If the salt is unset, resolve the missing salt with a tested credential migration before starting the proxy. Keep your existing config, model list,
 database connection and callbacks. For another LiteLLM version, use a Huawei
 image based on the same LiteLLM version before switching.
 

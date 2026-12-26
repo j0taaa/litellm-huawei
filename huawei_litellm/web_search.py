@@ -75,7 +75,8 @@ async def apply_web_search(
         })
         return data
 
-    queries = [inspect_text(query) for query in _planner_queries(planner, config.max_queries)]
+    # Inspect every in-limit query before any search. Rewrites can make two queries identical.
+    queries = list(dict.fromkeys(inspect_text(query) for query in _planner_queries(planner, config.max_queries)))
     if not queries:
         _set_metadata(data, {"enabled": True, "mode": config.mode, "searched": False, "reason": "planner_returned_no_queries"})
         return data

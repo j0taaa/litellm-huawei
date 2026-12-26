@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useCallback, useState } from "react";
 import { Globe2, Layers3, Pencil, Plus, RefreshCcw, Trash2 } from "lucide-react";
 import type { ModelInfo } from "../../shared/types";
 import { api, messageFor, useResource } from "../api";
@@ -40,12 +40,12 @@ export function ModelsPage() {
     setModelDialog("Add OpenRouter model");
   }
 
-  function openEditModel(model: ModelInfo) {
+  const openEditModel = useCallback((model: ModelInfo) => {
     setMutationError("");
     setEditingModel(model);
     setForm(modelFormFromInfo(model));
     setModelDialog("Edit model");
-  }
+  }, []);
 
   function closeModelModal() {
     setModelDialog(null);
@@ -100,7 +100,7 @@ export function ModelsPage() {
     }
   }
 
-  async function deleteModel(model: ModelInfo) {
+  const deleteModel = useCallback(async (model: ModelInfo) => {
     const modelId = model.model_info?.id;
     if (!modelId) return;
     if (deleting || !window.confirm(`Delete model "${model.model_name}"?`)) return;
@@ -114,7 +114,7 @@ export function ModelsPage() {
     } finally {
       setDeleting(false);
     }
-  }
+  }, [deleting, reload]);
 
   async function syncCatalog() {
     if (syncing || deleting || !window.confirm("Sync the Huawei MaaS catalog? This adds new catalog deployments, updates existing ones, and removes retired ones.")) return;
@@ -197,34 +197,45 @@ export function ModelsPage() {
         </Modal>
       ) : null}
       {loadError ? <ResourceError error={loadError} retry={reload} /> : loading ? <EmptyState text="Loading models" /> : !models.length ? <EmptyState text="No models configured." /> : (
-        <table className="models-table">
-          <thead><tr><th>Name</th><th>Upstream</th><th>Provider</th><th>Vision</th><th>Max input</th><th>Max output</th><th>Input / 1M</th><th>Output / 1M</th><th className="management-actions-heading">Actions</th></tr></thead>
-          <tbody>{models.map((model) => (
-            <tr key={model.model_info?.id || model.model_name}>
-              <td data-label="Name"><span>
-                <span className="model-identifier" title={model.model_name}>{model.model_name}</span>
-                {model.display_name && model.display_name !== model.model_name && <small className="muted model-identifier" title={model.display_name}>{model.display_name}</small>}
-              </span></td>
-              <td data-label="Upstream"><span className="model-identifier" title={model.litellm_params?.model}>{model.litellm_params?.model || "-"}</span></td>
-              <td data-label="Provider" title={rawProviderLabel(model)}>{providerLabel(model)}</td>
-              <td data-label="Vision">{(model.model_info?.huawei_maas?.supports_vision ?? model.model_info?.supports_vision) ? "Yes" : "No"}</td>
-              <td data-label="Max input"><TokenCount value={model.model_info?.max_input_tokens} /></td>
-              <td data-label="Max output"><TokenCount value={model.model_info?.max_output_tokens} /></td>
-              <td data-label="Input / 1M">{perMillion(model.model_info?.input_cost_per_token)}</td>
-              <td data-label="Output / 1M">{perMillion(model.model_info?.output_cost_per_token)}</td>
-              <td data-label="Actions">
-                <div className="row-actions">
-                  <button className="icon" onClick={() => openEditModel(model)} aria-label="Edit model" title={model.model_info?.id ? "Edit model" : "Model identifier unavailable"} disabled={syncing || deleting || !model.model_info?.id}><Pencil size={16} /></button>
-                  <button className="icon danger" onClick={() => deleteModel(model)} aria-label="Delete model" title="Delete model" disabled={syncing || deleting || !model.model_info?.id}><Trash2 size={16} /></button>
-                </div>
-              </td>
-            </tr>
-          ))}</tbody>
-        </table>
+        <ModelsTable models={models} busy={syncing || deleting} onEdit={openEditModel} onDelete={deleteModel} />
       )}
     </section>
   );
 }
+
+const ModelsTable = memo(function ModelsTable({ models, busy, onEdit, onDelete }: {
+  models: ModelInfo[];
+  busy: boolean;
+  onEdit: (model: ModelInfo) => void;
+  onDelete: (model: ModelInfo) => void;
+}) {
+  return (
+    <table className="models-table">
+      <thead><tr><th>Name</th><th>Upstream</th><th>Provider</th><th>Vision</th><th>Max input</th><th>Max output</th><th>Input / 1M</th><th>Output / 1M</th><th className="management-actions-heading">Actions</th></tr></thead>
+      <tbody>{models.map((model) => (
+        <tr key={model.model_info?.id || model.model_name}>
+          <td data-label="Name"><span>
+            <span className="model-identifier" title={model.model_name}>{model.model_name}</span>
+            {model.display_name && model.display_name !== model.model_name && <small className="muted model-identifier" title={model.display_name}>{model.display_name}</small>}
+          </span></td>
+          <td data-label="Upstream"><span className="model-identifier" title={model.litellm_params?.model}>{model.litellm_params?.model || "-"}</span></td>
+          <td data-label="Provider" title={rawProviderLabel(model)}>{providerLabel(model)}</td>
+          <td data-label="Vision">{(model.model_info?.huawei_maas?.supports_vision ?? model.model_info?.supports_vision) ? "Yes" : "No"}</td>
+          <td data-label="Max input"><TokenCount value={model.model_info?.max_input_tokens} /></td>
+          <td data-label="Max output"><TokenCount value={model.model_info?.max_output_tokens} /></td>
+          <td data-label="Input / 1M">{perMillion(model.model_info?.input_cost_per_token)}</td>
+          <td data-label="Output / 1M">{perMillion(model.model_info?.output_cost_per_token)}</td>
+          <td data-label="Actions">
+            <div className="row-actions">
+              <button className="icon" onClick={() => onEdit(model)} aria-label="Edit model" title={model.model_info?.id ? "Edit model" : "Model identifier unavailable"} disabled={busy || !model.model_info?.id}><Pencil size={16} /></button>
+              <button className="icon danger" onClick={() => onDelete(model)} aria-label="Delete model" title="Delete model" disabled={busy || !model.model_info?.id}><Trash2 size={16} /></button>
+            </div>
+          </td>
+        </tr>
+      ))}</tbody>
+    </table>
+  );
+});
 
 const compactTokens = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 const unitPrice = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 6 });

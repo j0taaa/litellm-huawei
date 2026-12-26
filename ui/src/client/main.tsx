@@ -256,8 +256,9 @@ function AppLayout({ session, route, onNavigate, onLogout, adminUiUrl, children 
 }
 
 function liteLLMUiUrl(): string {
-  const host = window.location.hostname.includes(":") ? `[${window.location.hostname}]` : window.location.hostname;
-  return `${window.location.protocol}//${host}:4000/ui/`;
+  const url = new URL("/ui/", window.location.origin);
+  url.port = "4000";
+  return url.href;
 }
 
 function NavLink({ active, icon, label, path, onNavigate }: { active: boolean; icon: React.ReactNode; label: string; path: RoutePath; onNavigate: (path: RoutePath) => void }) {
