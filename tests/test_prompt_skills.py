@@ -12,7 +12,7 @@ def test_structured_input_updates_only_the_last_user_text():
     data = {"input": [{"role": "user", "content": [first, last]}]}
     apply_prompt_skills(data, POLICY)
     assert first["text"] == "first"
-    assert "Return a table." in last["text"]
+    assert last["text"] == "second\n\nAvailable built-in skills for this request:\n- Format (key): Return a table."
     assert proxy_metadata(data)["huawei_prompt_skills_applied"][0]["id"] == "format"
 
 

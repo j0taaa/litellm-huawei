@@ -149,8 +149,8 @@ describe.skipIf(!dbUrl)("UI HTTP against isolated PostgreSQL", () => {
   it("guards admin routes before access and leaves policy, skill and assignment tables unchanged", async () => {
     const app = await appPromise;
     const counts = () => pool.query(`
-      SELECT (SELECT count(*) FROM prompt_policies), (SELECT count(*) FROM prompt_policy_assignments),
-             (SELECT count(*) FROM prompt_skills), (SELECT count(*) FROM prompt_skill_assignments)
+      SELECT (SELECT count(*) FROM prompt_policies) AS prompt_policies, (SELECT count(*) FROM prompt_policy_assignments) AS prompt_policy_assignments,
+             (SELECT count(*) FROM prompt_skills) AS prompt_skills, (SELECT count(*) FROM prompt_skill_assignments) AS prompt_skill_assignments
     `).then((result) => result.rows);
     const before = await counts();
     const calls = request.mock.calls.length;

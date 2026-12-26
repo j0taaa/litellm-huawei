@@ -26,6 +26,7 @@ sys.modules.setdefault("litellm.integrations", integrations)
 sys.modules.setdefault("litellm.integrations.custom_logger", custom_logger)
 
 import custom_callbacks
+from huawei_litellm import image_support
 from custom_callbacks import HuaweiMaaSCostLogger, _reservations_from_kwargs
 from tests.fixtures import CATALOG
 
@@ -222,51 +223,63 @@ def test_image_lookups_only_when_needed(monkeypatch, content):
         vision.assert_not_awaited()
 
 
-def test_image_request_to_text_only_model_is_transformed_when_key_enabled(monkeypatch):
-    logger = logger_with_team(monkeypatch, {})
+def image_metadata(model, prompt):
+    return {"huawei_image_support": {"enabled": True, "vision_model": model, "extraction_prompt": prompt}}
 
-    async def fake_apply(data, *, config, supports_vision, api_key=None, **kwargs):
-        assert not supports_vision
-        assert api_key == "sk-user-key"
-        assert config.vision_model == "openrouter/qwen-vl"
-        assert config.extraction_prompt == "Key image prompt."
-        data["messages"][0]["content"] = "What is this?\n\nImage analysis:\nA chart with revenue bars."
-        data["metadata"] = {"huawei_image_extraction": {"extracted": True, "model": config.vision_model}}
-        return data
 
-    monkeypatch.setattr(custom_callbacks, "apply_image_support", fake_apply)
+def assert_image_extraction(
+    monkeypatch, *, team_metadata, key_metadata, defaults, expected_model, expected_prompt, question=""
+):
+    logger = logger_with_team(monkeypatch, team_metadata)
 
     async def image_support_config():
-        return {"enabled": True}
+        return defaults
 
-    async def model_supports_vision(model_id):
-        return False
+    requests = []
+
+    def fake_litellm_request(url, api_key, payload):
+        requests.append((url, api_key, payload))
+        return {"choices": [{"message": {"content": "A chart with revenue bars."}}]}
 
     monkeypatch.setattr(logger, "_image_support_config", image_support_config)
-    monkeypatch.setattr(logger, "_model_supports_vision", model_supports_vision)
+    monkeypatch.setenv("HUAWEI_LITELLM_INTERNAL_BASE_URL", "http://litellm.test")
+    monkeypatch.setattr(image_support, "_litellm_request", fake_litellm_request)
 
-    data = run(
-        logger.async_pre_call_hook(
-            {"token": "key-a", "api_key": "sk-user-key", "metadata": {"huawei_image_support": {"enabled": True, "vision_model": "openrouter/qwen-vl", "extraction_prompt": "Key image prompt."}}},
-            None,
-            {
-                "model": "deepseek-v4-pro",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": "What is this?"},
-                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
-                        ],
-                    }
-                ],
-            },
-            "chat",
-        )
+    auth = {"token": "key-a", "api_key": "sk-user-key", "metadata": key_metadata}
+    if team_metadata:
+        auth["team_id"] = "team-a"
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}
+    content = [{"type": "text", "text": question}] if question else []
+    content.append(image)
+    data = {"model": "deepseek-v4-pro", "messages": [{"role": "user", "content": content}]}
+
+    returned = run(logger.async_pre_call_hook(auth, None, data, "chat"))
+
+    assert len(requests) == 1
+    url, api_key, payload = requests[0]
+    assert url == "http://litellm.test/chat/completions"
+    assert api_key == "sk-user-key"
+    assert payload["model"] == expected_model
+    assert payload["messages"] == [
+        {"role": "system", "content": expected_prompt},
+        {"role": "user", "content": [{"type": "text", "text": question or "Analyze the attached image."}, image]},
+    ]
+    prefix = f"{question}\n\n" if question else ""
+    expected_text = prefix + "Image analysis:\nA chart with revenue bars."
+    assert returned["messages"] == [{"role": "user", "content": expected_text}]
+    assert returned["metadata"]["huawei_image_extraction"] == {"extracted": True, "model": expected_model}
+
+
+def test_image_request_to_text_only_model_is_transformed_when_key_enabled(monkeypatch):
+    assert_image_extraction(
+        monkeypatch,
+        team_metadata={},
+        key_metadata=image_metadata("openrouter/qwen-vl", "Key image prompt."),
+        defaults={"enabled": True},
+        expected_model="openrouter/qwen-vl",
+        expected_prompt="Key image prompt.",
+        question="What is this?",
     )
-
-    assert data["messages"][0]["content"].endswith("A chart with revenue bars.")
-    assert data["metadata"]["huawei_image_extraction"]["extracted"] is True
 
 
 def test_image_request_to_text_only_model_is_unchanged_when_not_enabled(monkeypatch):
@@ -296,61 +309,25 @@ def test_image_request_to_text_only_model_is_unchanged_when_not_enabled(monkeypa
 
 
 def test_image_request_to_text_only_model_is_transformed_when_team_enabled(monkeypatch):
-    logger = logger_with_team(monkeypatch, {"huawei_image_support": {"enabled": True, "vision_model": "openrouter/team-vl", "extraction_prompt": "Team image prompt."}})
-
-    async def fake_apply(data, *, config, supports_vision, api_key=None, **kwargs):
-        assert api_key == "sk-user-key"
-        assert config.vision_model == "openrouter/team-vl"
-        assert config.extraction_prompt == "Team image prompt."
-        data["metadata"] = {"huawei_image_extraction": {"extracted": True, "model": config.vision_model}}
-        return data
-
-    monkeypatch.setattr(custom_callbacks, "apply_image_support", fake_apply)
-
-    async def image_support_config():
-        return {"enabled": True}
-
-    monkeypatch.setattr(logger, "_image_support_config", image_support_config)
-
-    data = run(
-        logger.async_pre_call_hook(
-            {"token": "key-a", "api_key": "sk-user-key", "team_id": "team-a", "metadata": {}},
-            None,
-            {"model": "deepseek-v4-pro", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}]}]},
-            "chat",
-        )
+    assert_image_extraction(
+        monkeypatch,
+        team_metadata=image_metadata("openrouter/team-vl", "Team image prompt."),
+        key_metadata={},
+        defaults={"enabled": True},
+        expected_model="openrouter/team-vl",
+        expected_prompt="Team image prompt.",
     )
-
-    assert data["metadata"]["huawei_image_extraction"]["extracted"] is True
 
 
 def test_key_image_config_overrides_team_image_config(monkeypatch):
-    logger = logger_with_team(monkeypatch, {"huawei_image_support": {"enabled": True, "vision_model": "openrouter/team-vl", "extraction_prompt": "Team prompt."}})
-
-    async def fake_apply(data, *, config, supports_vision, api_key=None, **kwargs):
-        assert api_key == "sk-user-key"
-        assert config.vision_model == "openrouter/key-vl"
-        assert config.extraction_prompt == "Key prompt."
-        data["metadata"] = {"huawei_image_extraction": {"extracted": True, "model": config.vision_model}}
-        return data
-
-    monkeypatch.setattr(custom_callbacks, "apply_image_support", fake_apply)
-
-    async def image_support_config():
-        return {"enabled": False, "vision_model": "openrouter/default-vl", "extraction_prompt": "Default prompt."}
-
-    monkeypatch.setattr(logger, "_image_support_config", image_support_config)
-
-    data = run(
-        logger.async_pre_call_hook(
-            {"token": "key-a", "api_key": "sk-user-key", "team_id": "team-a", "metadata": {"huawei_image_support": {"enabled": True, "vision_model": "openrouter/key-vl", "extraction_prompt": "Key prompt."}}},
-            None,
-            {"model": "deepseek-v4-pro", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}]}]},
-            "chat",
-        )
+    assert_image_extraction(
+        monkeypatch,
+        team_metadata=image_metadata("openrouter/team-vl", "Team prompt."),
+        key_metadata=image_metadata("openrouter/key-vl", "Key prompt."),
+        defaults={"enabled": False, "vision_model": "openrouter/default-vl", "extraction_prompt": "Default prompt."},
+        expected_model="openrouter/key-vl",
+        expected_prompt="Key prompt.",
     )
-
-    assert data["metadata"]["huawei_image_extraction"]["model"] == "openrouter/key-vl"
 
 
 def test_single_reservation_metadata_shape_still_parses():

@@ -105,8 +105,8 @@ describe("model catalog sync", () => {
     const model = catalog.models[0];
     const cachedInput = [{ start: 0, end: 100, tokenPriceUsdPerMillion: 0.03 }];
     const [entry] = modelEntries({ ...catalog, models: [{ ...model, pricing: { ...model.pricing, cachedInput } }] });
-    expect(entry.litellm_params.cache_read_input_token_cost).toBeCloseTo(0.00000003);
-    expect(entry.model_info.cache_read_input_token_cost).toBeCloseTo(0.00000003);
+    expect(entry.litellm_params.cache_read_input_token_cost).toBeCloseTo(0.00000003, 14);
+    expect(entry.model_info.cache_read_input_token_cost).toBeCloseTo(0.00000003, 14);
   });
 
   it("loads local catalog files", async () => {
